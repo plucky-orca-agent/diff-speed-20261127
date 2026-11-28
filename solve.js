@@ -14,7 +14,11 @@
 // makefun-diff/1 header, "@" hunk lines, "=" / "-" / "+" lines, 3 lines of
 // context, hunks merged when at most 6 kept lines apart, a "%" line after a
 // line whose text ends with no newline. Within a run of changes the
-// deletions are listed before the insertions.
+// deletions are listed before the insertions. The search is banded to
+// the diagonals that can still finish within an upper bound on the
+// distance built from unique-line anchors (an exact segment-distance
+// sum, hence a genuine script length), which skips provably useless
+// diagonals without changing the path found.
 
 /**
  * Split a text into line pieces on "\n" (the newline itself is not kept):
@@ -41,7 +45,145 @@ function prepText(text) {
  * from the valid move alone, and a diagonal neither move can reach is
  * marked -2. That keeps the loop tight while staying exact.
  */
-function myers(a, b) {
+/**
+ * Distance-only Myers on a[a0..a1) vs b[b0..b1) with a caller-provided
+ * scratch V array (no trace kept). Exact edit distance.
+ */
+function distScratch(a, b, a0, a1, b0, b1, V) {
+  const N = a1 - a0;
+  const M = b1 - b0;
+  const maxD = N + M;
+  const off = maxD;
+  V.fill(-2, 0, 2 * maxD + 1);
+  V[off + 1] = 0;
+  for (let d = 0; d <= maxD; d++) {
+    let j = off - d;
+    let vDown = V[j - 1];
+    for (let k = -d; k <= d; k += 2, j += 2) {
+      const vRight = V[j + 1];
+      const delX = vDown + 1;
+      let x = delX >= vRight ? delX : vRight;
+      let y = x - k;
+      if ((x >>> 0) > N || y > M) {
+        const delOk = vDown >= 0 && vDown < N;
+        const insOk = vRight >= 0 && vRight - (k + 1) < M;
+        if (delOk && insOk) x = delX >= vRight ? delX : vRight;
+        else if (delOk) x = vDown + 1;
+        else if (insOk) x = vRight;
+        else { V[j] = -2; vDown = vRight; continue; }
+        y = x - k;
+      }
+      while (x < N && y < M && a[a0 + x] === b[b0 + y]) { x++; y++; }
+      V[j] = x;
+      vDown = vRight;
+      if (x === N && y === M) return d;
+    }
+  }
+  return maxD;
+}
+
+/** Exact distance of one anchor-free segment, with cheap paths first. */
+function segDist(a, b, a0, a1, b0, b1, scratchV, rowA, rowB) {
+  while (a0 < a1 && b0 < b1 && a[a0] === b[b0]) { a0++; b0++; }
+  while (a1 > a0 && b1 > b0 && a[a1 - 1] === b[b1 - 1]) { a1--; b1--; }
+  const sn = a1 - a0;
+  const sm = b1 - b0;
+  if (sn === 0) return sm;
+  if (sm === 0) return sn;
+  if (sn <= 48 && sm <= 48) {
+    // LCS dynamic program: distance = sn + sm - 2 * lcs.
+    let rPrev = rowA;
+    let rCur = rowB;
+    rPrev.fill(0, 0, sm + 1);
+    for (let i = 1; i <= sn; i++) {
+      rCur[0] = 0;
+      const av = a[a0 + i - 1];
+      for (let j = 1; j <= sm; j++) {
+        rCur[j] = av === b[b0 + j - 1] ? rPrev[j - 1] + 1 : (rPrev[j] >= rCur[j - 1] ? rPrev[j] : rCur[j - 1]);
+      }
+      const t = rPrev; rPrev = rCur; rCur = t;
+    }
+    return sn + sm - 2 * rPrev[sm];
+  }
+  if (sn + sm <= 500) return distScratch(a, b, a0, a1, b0, b1, scratchV);
+  return sn + sm;
+}
+
+/**
+ * A valid upper bound on the edit distance of a vs b, built from a real
+ * script: lines unique to one position in both texts, taken in increasing
+ * order (LIS), are matched as anchors; the exact distances of the segments
+ * between anchors sum to the length of a genuine edit script, so the sum
+ * is >= the true distance. Returns -1 when no useful bound exists.
+ */
+function computeDub(a, b, idCount) {
+  const N = a.length;
+  const M = b.length;
+  const cntA = new Int32Array(idCount);
+  const cntB = new Int32Array(idCount);
+  for (let i = 0; i < N; i++) cntA[a[i]]++;
+  for (let j = 0; j < M; j++) cntB[b[j]]++;
+  const posB = new Int32Array(idCount);
+  for (let j = 0; j < M; j++) {
+    const id = b[j];
+    if (cntB[id] === 1) posB[id] = j + 1;
+  }
+  const candI = new Int32Array(N);
+  const candJ = new Int32Array(N);
+  let P = 0;
+  for (let i = 0; i < N; i++) {
+    const id = a[i];
+    if (cntA[id] === 1 && cntB[id] === 1) {
+      candI[P] = i;
+      candJ[P] = posB[id] - 1;
+      P++;
+    }
+  }
+  if (P < 8) return -1;
+  const tails = new Int32Array(P);
+  const tailsIdx = new Int32Array(P);
+  const prev = new Int32Array(P);
+  let L = 0;
+  for (let t = 0; t < P; t++) {
+    const j = candJ[t];
+    let lo = 0;
+    let hi = L;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (tails[mid] < j) lo = mid + 1;
+      else hi = mid;
+    }
+    prev[t] = lo > 0 ? tailsIdx[lo - 1] : -1;
+    tails[lo] = j;
+    tailsIdx[lo] = t;
+    if (lo === L) L++;
+  }
+  const ancI = new Int32Array(L);
+  const ancJ = new Int32Array(L);
+  let t = L > 0 ? tailsIdx[L - 1] : -1;
+  for (let s = L - 1; s >= 0; s--) {
+    ancI[s] = candI[t];
+    ancJ[s] = candJ[t];
+    t = prev[t];
+  }
+  const scratchV = new Int32Array(2 * 502 + 1);
+  const rowA = new Int32Array(49);
+  const rowB = new Int32Array(49);
+  let Dub = 0;
+  let pi = -1;
+  let pj = -1;
+  for (let s = 0; s <= L; s++) {
+    const ai = s < L ? ancI[s] : N;
+    const aj = s < L ? ancJ[s] : M;
+    Dub += segDist(a, b, pi + 1, ai, pj + 1, aj, scratchV, rowA, rowB);
+    if (Dub > N + M) return -1;
+    pi = ai;
+    pj = aj;
+  }
+  return Dub;
+}
+
+function myers(a, b, idCount) {
   const N = a.length;
   const M = b.length;
   // Padded copies with mismatching sentinels at the ends, so the snake
@@ -64,6 +206,14 @@ function myers(a, b) {
   }
   const maxD = N + M;
   const off = maxD;
+  const kt = N - M;
+  // Band the search to diagonals that can still finish within the anchor
+  // bound Dub: at level d only |k - kt| <= Dub - d can lie on a script of
+  // length <= Dub, and the reference path is such a script, so no diagonal
+  // the backtrack needs is ever skipped. Falls back to the full width
+  // when no bound is available.
+  let Dub = computeDub(a, b, idCount);
+  if (Dub < 0 || Dub > maxD) Dub = maxD;
   const V = new Int32Array(2 * maxD + 1);
   // V is indexed by k with offset `off`. An entry of -2 means that diagonal
   // is unreachable at its level (its only move would pass a text's end).
@@ -71,20 +221,41 @@ function myers(a, b) {
   // the edge diagonals read as their absent predecessor.
   V.fill(-2);
   V[off + 1] = 0;
-  // One V snapshot per level, for the backtrack. trace[d][k + d] is V_d[k].
+  // One V snapshot per level, for the backtrack. trace[d] holds the band
+  // slice of level d and traceLo[d] is its first diagonal.
   const trace = new Array(maxD + 1);
+  const traceLo = new Int32Array(maxD + 1);
   let D = -1;
   outer: for (let d = 0; d <= maxD; d++) {
+    let half = Dub - d;
+    if (half < 0) half = 0;
+    let kLo = kt - half;
+    if (kLo < -d) kLo = -d;
+    let kHi = kt + half;
+    if (kHi > d) kHi = d;
+    if (((kLo + d) & 1) !== 0) kLo++;
+    if (((kHi + d) & 1) !== 0) kHi--;
+    if (kLo > kHi) {
+      // Defensive widen; unreachable for a valid bound.
+      Dub = maxD;
+      half = Dub - d;
+      kLo = kt - half;
+      if (kLo < -d) kLo = -d;
+      kHi = kt + half;
+      if (kHi > d) kHi = d;
+      if (((kLo + d) & 1) !== 0) kLo++;
+      if (((kHi + d) & 1) !== 0) kHi--;
+    }
     // The deletion predecessor of diagonal k is the insertion predecessor
     // of diagonal k-2, so it is carried forward instead of re-read.
     // The loop steps the V index j (= k + off) directly; y = x - j + off.
-    let j = off - d;
-    const jEnd = off + d;
-    let vDown = V[j - 1]; // sentinel -2 for k = -d
+    let j = off + kLo;
+    const jEnd = off + kHi;
+    let vDown = V[j - 1]; // V_{d-1}[kLo - 1], or -2 when off the edge
     for (; j <= jEnd; j += 2) {
       const vRight = V[j + 1];
       const delX = vDown + 1;
-      let x = delX >= vRight ? delX : vRight;
+      let x = Math.max(delX, vRight);
       let y = x - j + off;
       if ((x >>> 0) > N || y > M) {
         // A move would pass a text's end (or no move can reach here):
@@ -115,24 +286,30 @@ function myers(a, b) {
         break outer;
       }
     }
-    trace[d] = V.slice(off - d, off + d + 1);
+    trace[d] = V.slice(off + kLo, off + kHi + 1);
+    traceLo[d] = kLo;
   }
 
-  // Backtrack from (N, M) at level D. trace[d-1][k + (d-1)] is V_{d-1}[k].
+  // Backtrack from (N, M) at level D. trace[d-1] holds V_{d-1} on its band
+  // slice; a diagonal outside the slice reads as -2 (unreachable), which
+  // the validity checks below treat exactly like the full trace does.
   const ops = new Uint8Array(N + M);
   let oi = N + M;
   let x = N;
   let y = M;
   for (let d = D; d > 0; d--) {
     const prev = trace[d - 1];
-    const po = d - 1;
+    const po = traceLo[d - 1];
+    const plen = prev.length;
     const k = x - y;
+    const iD = k - 1 - po;
+    const iU = k + 1 - po;
+    const vDown = iD < 0 || iD >= plen ? -2 : prev[iD];
+    const vRight = iU < 0 || iU >= plen ? -2 : prev[iU];
     let isDel;
     if (k === -d) isDel = false;
     else if (k === d) isDel = true;
     else {
-      const vDown = prev[k - 1 + po];
-      const vRight = prev[k + 1 + po];
       const delOk = vDown >= 0 && vDown < N;
       const insOk = vRight >= 0 && vRight - (k + 1) < M;
       if (delOk && insOk) {
@@ -145,10 +322,10 @@ function myers(a, b) {
     let px;
     let py;
     if (isDel) {
-      px = prev[k - 1 + po] + 1;
+      px = vDown + 1;
       py = px - k;
     } else {
-      px = prev[k + 1 + po];
+      px = vRight;
       py = px - k;
     }
     // The snake from (px, py) to (x, y) is equal lines.
@@ -171,8 +348,8 @@ function myers(a, b) {
 
 /** One patch line: the prefix and the line; a bare line gets "\n%\n" after it. */
 function emitLine(out, prefix, piece, hasNl) {
-  if (hasNl) out.push(prefix, piece, '\n');
-  else out.push(prefix, piece, '\n%\n');
+  if (hasNl) out.push(prefix + piece + '\n');
+  else out.push(prefix + piece + '\n%\n');
 }
 
 export function run(input) {
@@ -217,7 +394,7 @@ export function run(input) {
   const N = n - p - s;
   const M = m - p - s;
 
-  const mid = myers(a.subarray(p, n - s), b.subarray(p, m - s));
+  const mid = myers(a.subarray(p, n - s), b.subarray(p, m - s), nextId * 2);
 
   // Full op list: prefix equals, middle ops, suffix equals.
   const totalOps = p + mid.len + s;
