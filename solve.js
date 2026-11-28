@@ -821,8 +821,8 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  * runs the same banded Myers search and backtrack as the first module.
  * The module also writes the patch text; JS only decodes it.
  * Any input the pipeline cannot serve (ill-formed strings, an
- * empty middle, an oversized bound, a module error) falls back to
- * runV5 above. The module's WAT source:
+ * empty middle, an oversized bound, an overflowing intern table,
+ * a module error) falls back to runV5 above. The module's WAT source:
  *
  * ;; Pipeline core for solve.js: text splitting + line interning + the
  * ;; anchor distance bound, plus the banded Myers search and backtrack
@@ -913,10 +913,12 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *   ;; every table hit is verified byte for byte, so distinct lines never
  *   ;; share an id.
  *   (func $splitText (param $base i32) (param $len i32) (param $ids i32) (param $offs i32) (param $lens i32)
- *                    (param $htId i32) (param $htPtr i32) (param $htLen i32) (param $mask i32) (param $sentinel i32) (result i32)
+ *                    (param $htId i32) (param $htPtr i32) (param $htLen i32) (param $mask i32) (param $sentinel i32)
+ *                    (param $cnt i32) (param $epoch i32) (param $flag i32) (result i32)
  *     (local $pos i32) (local $start i32) (local $end i32) (local $hasNl i32) (local $idx i32)
  *     (local $ll i32) (local $h i32) (local $bi i32) (local $w i32) (local $t i32)
  *     (local $slot i32) (local $soff i32) (local $hid i32) (local $pid i32) (local $abs i32)
+ *     (local $lid i32) (local $cp i32) (local $probes i32)
  *     (block $outerDone
  *       (loop $outer
  *         (br_if $outerDone (i32.ge_u (local.get $start) (local.get $len)))
@@ -967,8 +969,14 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *                 (br $hlp)))))
  *         (local.set $h (i32.xor (local.get $h) (i32.shr_u (local.get $h) (i32.const 13))))
  *         (local.set $slot (i32.and (local.get $h) (local.get $mask)))
+ *         (local.set $probes (i32.const 0))
  *         (block $found
  *           (loop $probe
+ *             (local.set $probes (i32.add (local.get $probes) (i32.const 1)))
+ *             (if (i32.gt_u (local.get $probes) (i32.add (local.get $mask) (i32.const 1)))
+ *               (then
+ *                 (i32.store (local.get $flag) (i32.const 1))
+ *                 (return (i32.const -1))))
  *             (local.set $soff (i32.shl (local.get $slot) (i32.const 2)))
  *             (local.set $hid (i32.load (i32.add (local.get $htId) (local.get $soff))))
  *             (if (i32.eq (local.get $hid) (i32.const -1))
@@ -988,7 +996,15 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *             (br $probe)))
  *         (i32.store (i32.add (local.get $offs) (i32.mul (local.get $idx) (i32.const 4))) (local.get $abs))
  *         (i32.store (i32.add (local.get $lens) (i32.mul (local.get $idx) (i32.const 4))) (local.get $ll))
- *         (i32.store (i32.add (local.get $ids) (i32.mul (local.get $idx) (i32.const 4))) (i32.add (i32.mul (local.get $pid) (i32.const 2)) (local.get $hasNl)))
+ *         (local.set $lid (i32.add (i32.mul (local.get $pid) (i32.const 2)) (local.get $hasNl)))
+ *         (i32.store (i32.add (local.get $ids) (i32.mul (local.get $idx) (i32.const 4))) (local.get $lid))
+ *         (local.set $cp (i32.add (local.get $cnt) (i32.mul (local.get $lid) (i32.const 8))))
+ *         (if (i32.ne (i32.load (i32.add (local.get $cp) (i32.const 4))) (local.get $epoch))
+ *           (then
+ *             (i32.store (i32.add (local.get $cp) (i32.const 4)) (local.get $epoch))
+ *             (i32.store (local.get $cp) (i32.const 1)))
+ *           (else
+ *             (i32.store (local.get $cp) (i32.add (i32.load (local.get $cp)) (i32.const 1)))))
  *         (local.set $idx (i32.add (local.get $idx) (i32.const 1)))
  *         (local.set $start (i32.add (local.get $end) (local.get $hasNl)))
  *         (br $outer)))
@@ -1000,12 +1016,26 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *   (func (export "splitIntern") (param $inOld i32) (param $lenOld i32) (param $inNew i32) (param $lenNew i32)
  *       (param $aIds i32) (param $offA i32) (param $lenA i32) (param $bIds i32) (param $offB i32) (param $lenB i32)
  *       (param $htId i32) (param $htPtr i32) (param $htLen i32) (param $tableSize i32) (param $out i32)
- *     (local $mask i32) (local $n i32) (local $m i32) (local $p i32) (local $s i32)
+ *       (param $cntA i32) (param $cntB i32) (param $epoch i32)
+ *     (local $mask i32) (local $n i32) (local $m i32) (local $p i32) (local $s i32) (local $bad i32)
  *     (local.set $mask (i32.sub (local.get $tableSize) (i32.const 1)))
  *     (global.set $nextId (i32.const 0))
+ *     (i32.store (i32.add (local.get $out) (i32.const 20)) (i32.const 0))
  *     (memory.fill (local.get $htId) (i32.const 255) (i32.mul (local.get $tableSize) (i32.const 4)))
- *     (local.set $n (call $splitText (local.get $inOld) (local.get $lenOld) (local.get $aIds) (local.get $offA) (local.get $lenA) (local.get $htId) (local.get $htPtr) (local.get $htLen) (local.get $mask) (i32.const -1)))
- *     (local.set $m (call $splitText (local.get $inNew) (local.get $lenNew) (local.get $bIds) (local.get $offB) (local.get $lenB) (local.get $htId) (local.get $htPtr) (local.get $htLen) (local.get $mask) (i32.const -2)))
+ *     (local.set $n (call $splitText (local.get $inOld) (local.get $lenOld) (local.get $aIds) (local.get $offA) (local.get $lenA) (local.get $htId) (local.get $htPtr) (local.get $htLen) (local.get $mask) (i32.const -1) (local.get $cntA) (local.get $epoch) (i32.add (local.get $out) (i32.const 20))))
+ *     (local.set $bad (i32.eq (local.get $n) (i32.const -1)))
+ *     (if (i32.eqz (local.get $bad))
+ *       (then
+ *         (local.set $m (call $splitText (local.get $inNew) (local.get $lenNew) (local.get $bIds) (local.get $offB) (local.get $lenB) (local.get $htId) (local.get $htPtr) (local.get $htLen) (local.get $mask) (i32.const -2) (local.get $cntB) (local.get $epoch) (i32.add (local.get $out) (i32.const 20))))
+ *         (local.set $bad (i32.eq (local.get $m) (i32.const -1)))))
+ *     (if (local.get $bad)
+ *       (then
+ *         (i32.store (local.get $out) (i32.const 0))
+ *         (i32.store (i32.add (local.get $out) (i32.const 4)) (i32.const 0))
+ *         (i32.store (i32.add (local.get $out) (i32.const 8)) (i32.const 0))
+ *         (i32.store (i32.add (local.get $out) (i32.const 12)) (i32.const 0))
+ *         (i32.store (i32.add (local.get $out) (i32.const 16)) (i32.const 0)))
+ *       (else
  *     (block $pdone
  *       (loop $plp
  *         (br_if $pdone (i32.ge_u (local.get $p) (local.get $n)))
@@ -1024,7 +1054,7 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *     (i32.store (i32.add (local.get $out) (i32.const 4)) (local.get $m))
  *     (i32.store (i32.add (local.get $out) (i32.const 8)) (local.get $p))
  *     (i32.store (i32.add (local.get $out) (i32.const 12)) (local.get $s))
- *     (i32.store (i32.add (local.get $out) (i32.const 16)) (i32.mul (global.get $nextId) (i32.const 2))))
+ *     (i32.store (i32.add (local.get $out) (i32.const 16)) (i32.mul (global.get $nextId) (i32.const 2))))))
  * 
  *   ;; Distance-only Myers on a[a0..a1) vs b[b0..b1), scratch V. Exact.
  *   (func $distScratch (param $a i32) (param $b i32) (param $a0 i32) (param $a1 i32) (param $b0 i32) (param $b1 i32) (param $V i32) (result i32)
@@ -1162,30 +1192,18 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *   (func (export "dub") (param $a i32) (param $b i32) (param $N i32) (param $M i32) (param $idCount i32)
  *       (param $cntA i32) (param $cntB i32) (param $posB i32) (param $candI i32) (param $candJ i32)
  *       (param $tails i32) (param $tailsIdx i32) (param $prev i32) (param $ancI i32) (param $ancJ i32)
- *       (param $scratchV i32) (param $rowA i32) (param $rowB i32) (result i32)
+ *       (param $scratchV i32) (param $rowA i32) (param $rowB i32) (param $epoch i32) (result i32)
  *     (local $i i32) (local $j i32) (local $id i32) (local $P i32) (local $L i32) (local $t i32)
+ *     (local $cpA i32) (local $cpB i32) (local $valA i32) (local $valB i32)
  *     (local $lo i32) (local $hi i32) (local $mid i32) (local $s i32) (local $Dub i32) (local $pi i32) (local $pj i32) (local $ai i32) (local $aj i32)
- *     (memory.fill (local.get $cntA) (i32.const 0) (i32.mul (local.get $idCount) (i32.const 4)))
- *     (memory.fill (local.get $cntB) (i32.const 0) (i32.mul (local.get $idCount) (i32.const 4)))
  *     (memory.fill (local.get $posB) (i32.const 0) (i32.mul (local.get $idCount) (i32.const 4)))
- *     (block $d1 (loop $l1
- *       (br_if $d1 (i32.ge_s (local.get $i) (local.get $N)))
- *       (local.set $id (i32.load (i32.add (local.get $a) (i32.mul (local.get $i) (i32.const 4)))))
- *       (i32.store (i32.add (local.get $cntA) (i32.mul (local.get $id) (i32.const 4))) (i32.add (i32.load (i32.add (local.get $cntA) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1)))
- *       (local.set $i (i32.add (local.get $i) (i32.const 1)))
- *       (br $l1)))
- *     (local.set $j (i32.const 0))
- *     (block $d2 (loop $l2
- *       (br_if $d2 (i32.ge_s (local.get $j) (local.get $M)))
- *       (local.set $id (i32.load (i32.add (local.get $b) (i32.mul (local.get $j) (i32.const 4)))))
- *       (i32.store (i32.add (local.get $cntB) (i32.mul (local.get $id) (i32.const 4))) (i32.add (i32.load (i32.add (local.get $cntB) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1)))
- *       (local.set $j (i32.add (local.get $j) (i32.const 1)))
- *       (br $l2)))
  *     (local.set $j (i32.const 0))
  *     (block $d3 (loop $l3
  *       (br_if $d3 (i32.ge_s (local.get $j) (local.get $M)))
  *       (local.set $id (i32.load (i32.add (local.get $b) (i32.mul (local.get $j) (i32.const 4)))))
- *       (if (i32.eq (i32.load (i32.add (local.get $cntB) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1))
+ *       (local.set $cpB (i32.add (local.get $cntB) (i32.mul (local.get $id) (i32.const 8))))
+ *       (local.set $valB (select (i32.load (local.get $cpB)) (i32.const 0) (i32.eq (i32.load (i32.add (local.get $cpB) (i32.const 4))) (local.get $epoch))))
+ *       (if (i32.eq (local.get $valB) (i32.const 1))
  *         (then (i32.store (i32.add (local.get $posB) (i32.mul (local.get $id) (i32.const 4))) (i32.add (local.get $j) (i32.const 1)))))
  *       (local.set $j (i32.add (local.get $j) (i32.const 1)))
  *       (br $l3)))
@@ -1193,8 +1211,12 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *     (block $d4 (loop $l4
  *       (br_if $d4 (i32.ge_s (local.get $i) (local.get $N)))
  *       (local.set $id (i32.load (i32.add (local.get $a) (i32.mul (local.get $i) (i32.const 4)))))
- *       (if (i32.and (i32.eq (i32.load (i32.add (local.get $cntA) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1))
- *                    (i32.eq (i32.load (i32.add (local.get $cntB) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1)))
+ *       (local.set $cpA (i32.add (local.get $cntA) (i32.mul (local.get $id) (i32.const 8))))
+ *       (local.set $valA (select (i32.load (local.get $cpA)) (i32.const 0) (i32.eq (i32.load (i32.add (local.get $cpA) (i32.const 4))) (local.get $epoch))))
+ *       (local.set $cpB (i32.add (local.get $cntB) (i32.mul (local.get $id) (i32.const 8))))
+ *       (local.set $valB (select (i32.load (local.get $cpB)) (i32.const 0) (i32.eq (i32.load (i32.add (local.get $cpB) (i32.const 4))) (local.get $epoch))))
+ *       (if (i32.and (i32.eq (local.get $valA) (i32.const 1))
+ *                    (i32.eq (local.get $valB) (i32.const 1)))
  *         (then
  *           (i32.store (i32.add (local.get $candI) (i32.mul (local.get $P) (i32.const 4))) (local.get $i))
  *           (i32.store (i32.add (local.get $candJ) (i32.mul (local.get $P) (i32.const 4))) (i32.sub (i32.load (i32.add (local.get $posB) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1)))
@@ -1487,6 +1509,7 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *     (local $j i32) (local $jEnd i32)
  *     (local $vDown i32) (local $vRight i32) (local $delX i32) (local $x i32) (local $y i32)
  *     (local $k i32) (local $cursor i32) (local $delOk i32) (local $insOk i32) (local $count i32)
+ *     (local $lim i32)
  *     (local $need i32) (local $have i32)
  * 
  *     (local.set $maxD (i32.add (local.get $N) (local.get $M)))
@@ -1529,6 +1552,7 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *         ;; one level: j walks the V index of diagonals kLo..kHi step 2
  *         (local.set $j (i32.add (local.get $off) (local.get $kLo)))
  *         (local.set $jEnd (i32.add (local.get $off) (local.get $kHi)))
+ *         (local.set $lim (i32.add (local.get $M) (local.get $kLo)))
  *         (local.set $vDown (i32.load (i32.add (local.get $v) (i32.mul (i32.sub (local.get $j) (i32.const 1)) (i32.const 4)))))
  *         (block $rowDone
  *           (loop $cols
@@ -1536,8 +1560,7 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *             (local.set $vRight (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $j) (i32.const 1)) (i32.const 4)))))
  *             (local.set $delX (i32.add (local.get $vDown) (i32.const 1)))
  *             (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight))))
- *             (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
- *             (if (i32.or (i32.gt_u (local.get $x) (local.get $N)) (i32.gt_s (local.get $y) (local.get $M)))
+ *             (if (i32.or (i32.gt_u (local.get $x) (local.get $N)) (i32.gt_s (local.get $x) (local.get $lim)))
  *               (then
  *                 ;; a move would pass a text's end: keep the valid move only
  *                 (local.set $k (i32.sub (local.get $j) (local.get $off)))
@@ -1557,10 +1580,12 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *                             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (i32.const -2))
  *                             (local.set $vDown (local.get $vRight))
  *                             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *                             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
  *                             (br $cols)
  *                           ))))))
  *                 (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
  *               ))
+ *             (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
  *             ;; snake: follow equal lines
  *             (block $snakeDone
  *               (loop $snake
@@ -1573,6 +1598,7 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (local.get $x))
  *             (local.set $vDown (local.get $vRight))
  *             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
  *             (br $cols)))
  *         ;; termination: the goal diagonal reached the end of the old text
  *         (if (i32.eq (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (local.get $kt)) (i32.const 4)))) (local.get $N))
@@ -1683,9 +1709,10 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  */
 
 const PIPELINE_WASM_B64 =
-  'AGFzbQEAAAABfgpgA39/fwF/YAJ/fwF/YAR/f39/AX9gCn9/f39/f39/f38Bf2APf39/f39/f39/f39/f39/AGAHf39/f39/fwF/YAl/f39/f39/f38Bf2ASf39/f39/f39/f39/f39/f39/AX9gBX9/f39/AX9gDX9/f39/f39/f39/f38BfwMPDgABAQIDBAUGBwAICQYFBQMBAAEGBgF/AUEACwdIBwZtZW1vcnkCAApjb3VudExpbmVzAAMLc3BsaXRJbnRlcm4ABQNkdWIACARlbWl0AAsHZm9yd2FyZAAMCWJhY2t0cmFjawANCsYrDmcBAn8gAkF8cSEEAkADQCADIARPDQEgACADaigCACABIANqKAIARwRAQQAPCyADQQRqIQMMAAsLAkADQCADIAJPDQEgACADai0AACABIANqLQAARwRAQQAPCyADQQFqIQMMAAsLQQELcAEDf0HFu/KIeCABcyECIAFBfHEhBAJAA0AgAyAETw0BIAIgACADaigCAHNBk4OACGwhAiADQQRqIQMMAAsLAkADQCADIAFPDQEgAiAAIANqLQAAc0GTg4AIbCECIANBAWohAwwACwsgAiACQQ12cwueAQEDfyABRQRAQQAPCwJAA0AgAkEEaiABSw0BIAAgAmooAgBBipSo0ABzIQQgAyAEQf/+/fsHcUH//v37B2ogBHJBf3NBgIGChHhxaWohAyACQQRqIQIMAAsLAkADQCACIAFPDQEgACACai0AAEEKRgRAIANBAWohAwsgAkEBaiECDAALCyAAIAFBAWtqLQAAQQpGBEAgAw8LIANBAWoLDwAgACABEAIgAiADEAJqC5YEAQ9/AkADQCALIAFPDQEgASEMQQAhDSALIQoCQANAIApBBGogAUsNASAAIApqKAIAQYqUqNAAcyETIBNB//79+wdxQf/+/fsHaiATckF/c0GAgYKEeHEhEiASBEAgCiASaEEDdmohDEEBIQ0MAgsgCkEEaiEKDAALCyANRQRAAkADQCAKIAFPDQEgACAKai0AAEEKRgRAIAohDEEBIQ0MAgsgCkEBaiEKDAALCwsgDCALayEPIAAgC2ohGCAPQQRPBEAgGCgCACAPc0GTg4AIbCEQIBAgGCAPQQF2QXxxaigCAHNBvdzKlXxsIRAgECAYIA9BBGtqKAIAc0Gv1tO+AmwhEAVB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';
+  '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';
 
 let pipeInst = null;
+let pipeEpoch = 0;
 try {
   const bytes = Uint8Array.from(atob(PIPELINE_WASM_B64), (c) => c.charCodeAt(0));
   pipeInst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
@@ -1699,49 +1726,84 @@ const utf8Decoder = new TextDecoder();
 function runPipe(input) {
   const inst = pipeInst;
   const mem = inst.exports.memory;
-  const ob = utf8Encoder.encode(input.old);
-  const nb = utf8Encoder.encode(input.new);
   const inOld = 1024;
-  const inNew = (inOld + ob.length + 64 + 3) & ~3;
-  const inputsEnd = inNew + nb.length;
-  if (mem.buffer.byteLength < inputsEnd) {
-    mem.grow(Math.ceil((inputsEnd - mem.buffer.byteLength) / 65536));
+  // Write both texts into the module as UTF-8, directly when possible
+  // (a text of L code units needs at most 3L bytes, so the views are
+  // always large enough; the byte counts come back in `written`).
+  const reserve = inOld + 3 * input.old.length + 64 + 3 * input.new.length + 64;
+  if (mem.buffer.byteLength < reserve) {
+    mem.grow(Math.ceil((reserve - mem.buffer.byteLength) / 65536));
   }
-  const u8 = new Uint8Array(mem.buffer);
-  u8.set(ob, inOld);
-  u8.set(nb, inNew);
-  const totalLines = inst.exports.countLines(inOld, ob.length, inNew, nb.length);
-  let tableSize = 2;
-  while (tableSize < totalLines * 2 + 2) tableSize *= 2;
-  const maxLines = totalLines + 2;
+  let obLen = -1;
+  let nbLen = -1;
+  let inNew = 0;
+  if (typeof utf8Encoder.encodeInto === 'function') {
+    const r1 = utf8Encoder.encodeInto(input.old, new Uint8Array(mem.buffer, inOld, 3 * input.old.length + 64));
+    if (r1.read === input.old.length) {
+      obLen = r1.written;
+      inNew = (inOld + obLen + 64 + 3) & ~3;
+      if (mem.buffer.byteLength < inNew + 3 * input.new.length + 64) {
+        mem.grow(Math.ceil((inNew + 3 * input.new.length + 64 - mem.buffer.byteLength) / 65536));
+      }
+      const r2 = utf8Encoder.encodeInto(input.new, new Uint8Array(mem.buffer, inNew, 3 * input.new.length + 64));
+      if (r2.read === input.new.length) nbLen = r2.written;
+    }
+  }
+  if (obLen < 0 || nbLen < 0) {
+    const ob = utf8Encoder.encode(input.old);
+    const nb = utf8Encoder.encode(input.new);
+    obLen = ob.length;
+    nbLen = nb.length;
+    inNew = (inOld + obLen + 64 + 3) & ~3;
+    const inputsEnd0 = inNew + nbLen;
+    if (mem.buffer.byteLength < inputsEnd0) {
+      mem.grow(Math.ceil((inputsEnd0 - mem.buffer.byteLength) / 65536));
+    }
+    const u8 = new Uint8Array(mem.buffer);
+    u8.set(ob, inOld);
+    u8.set(nb, inNew);
+  }
+  const inputsEnd = inNew + nbLen;
+  // Regions are sized from byte-count upper bounds (a text of B bytes
+  // has at most B + 1 lines), so no counting pass is needed. The
+  // intern table is sized from an estimate (average line >= 16 bytes);
+  // if a pathological input overflows it, splitIntern flags it and
+  // this run falls back to runV5.
+  const maxLinesB = obLen + nbLen + 2;
+  let tableSize = 1024;
+  const estLines = (obLen + nbLen) >> 3;
+  while (tableSize < 2 * estLines + 2 && tableSize < 4194304) tableSize *= 2;
   const aIds = (inputsEnd + 64 + 3) & ~3;
-  const offA = aIds + 4 * (maxLines + 1);
-  const lenA = offA + 4 * maxLines;
-  const bIds = lenA + 4 * maxLines;
-  const offB = bIds + 4 * (maxLines + 1);
-  const lenB = offB + 4 * maxLines;
-  const htId = lenB + 4 * maxLines;
+  const offA = aIds + 4 * (maxLinesB + 1);
+  const lenA = offA + 4 * maxLinesB;
+  const bIds = lenA + 4 * maxLinesB;
+  const offB = bIds + 4 * (maxLinesB + 1);
+  const lenB = offB + 4 * maxLinesB;
+  const htId = lenB + 4 * maxLinesB;
   const htPtr = htId + 4 * tableSize;
   const htLen = htPtr + 4 * tableSize;
   const out = htLen + 4 * tableSize;
   // Anchor-bound scratch (sized by upper bounds on lines and ids).
-  const maxIds = 2 * maxLines + 4;
+  // The count arrays hold (value, epoch) pairs maintained by
+  // splitIntern itself; the epoch makes stale counts from earlier
+  // calls invisible without any clearing pass.
+  const maxIdsB = 2 * maxLinesB + 4;
   const cntA = out + 32;
-  const cntB = cntA + 4 * maxIds;
-  const posB = cntB + 4 * maxIds;
-  const candI = posB + 4 * maxIds;
-  const candJ = candI + 4 * maxLines;
-  const tails = candJ + 4 * maxLines;
-  const tailsIdx = tails + 4 * maxLines;
-  const prev = tailsIdx + 4 * maxLines;
-  const ancI = prev + 4 * maxLines;
-  const ancJ = ancI + 4 * maxLines;
-  const scratchV = ancJ + 4 * maxLines;
+  const cntB = cntA + 8 * maxIdsB;
+  const posB = cntB + 8 * maxIdsB;
+  const candI = posB + 4 * maxIdsB;
+  const candJ = candI + 4 * maxLinesB;
+  const tails = candJ + 4 * maxLinesB;
+  const tailsIdx = tails + 4 * maxLinesB;
+  const prev = tailsIdx + 4 * maxLinesB;
+  const ancI = prev + 4 * maxLinesB;
+  const ancJ = ancI + 4 * maxLinesB;
+  const scratchV = ancJ + 4 * maxLinesB;
   const rowA = scratchV + 4 * 1005;
   const rowB = rowA + 4 * 49;
   // Search regions; the trace region is last (forward grows memory).
   const vOff = rowB + 4 * 49;
-  const maxD = totalLines + 2;
+  const maxD = maxLinesB + 2;
   const tOffOff = vOff + 4 * (2 * maxD + 1);
   const tLoOff = tOffOff + 4 * (maxD + 1);
   const opsOff = tLoOff + 4 * (maxD + 1);
@@ -1749,8 +1811,10 @@ function runPipe(input) {
   if (mem.buffer.byteLength < tDataOff) {
     mem.grow(Math.ceil((tDataOff - mem.buffer.byteLength) / 65536));
   }
-  inst.exports.splitIntern(inOld, ob.length, inNew, nb.length, aIds, offA, lenA, bIds, offB, lenB, htId, htPtr, htLen, tableSize, out);
+  const myEpoch = ++pipeEpoch;
+  inst.exports.splitIntern(inOld, obLen, inNew, nbLen, aIds, offA, lenA, bIds, offB, lenB, htId, htPtr, htLen, tableSize, out, cntA, cntB, myEpoch);
   let i32 = new Int32Array(mem.buffer);
+  if (i32[out / 4 + 5] !== 0) return null;
   const n = i32[out / 4];
   const m = i32[out / 4 + 1];
   const p = i32[out / 4 + 2];
@@ -1761,7 +1825,7 @@ function runPipe(input) {
   if (N === 0 || M === 0) return null;
   const aMid = aIds + 4 * p;
   const bMid = bIds + 4 * p;
-  let Dub = inst.exports.dub(aMid, bMid, N, M, idCount, cntA, cntB, posB, candI, candJ, tails, tailsIdx, prev, ancI, ancJ, scratchV, rowA, rowB);
+  let Dub = inst.exports.dub(aMid, bMid, N, M, idCount, cntA, cntB, posB, candI, candJ, tails, tailsIdx, prev, ancI, ancJ, scratchV, rowA, rowB, myEpoch);
   const maxDm = N + M;
   if (Dub < 0 || Dub > maxDm) Dub = maxDm;
   if (Dub > 16384) return null;
@@ -1790,12 +1854,13 @@ function runPipe(input) {
   const runsOff = fullOff + totalOps + 64;
   const numBuf = runsOff + 20 * (totalOps + 2);
   const outBase = numBuf + 64;
-  const outBound = ob.length + nb.length + 3 * (n + m) + 8192;
+  const outBound = obLen + nbLen + 3 * (n + m) + 8192;
   if (mem.buffer.byteLength < outBase + outBound) {
     mem.grow(Math.ceil((outBase + outBound - mem.buffer.byteLength) / 65536));
   }
-  const oldBare = ob.length > 0 && ob[ob.length - 1] !== 10 ? 1 : 0;
-  const newBare = nb.length > 0 && nb[nb.length - 1] !== 10 ? 1 : 0;
+  const u8e = new Uint8Array(mem.buffer);
+  const oldBare = obLen > 0 && u8e[inOld + obLen - 1] !== 10 ? 1 : 0;
+  const newBare = nbLen > 0 && u8e[inNew + nbLen - 1] !== 10 ? 1 : 0;
   const outLen = inst.exports.emit(fullOff, totalOps, n, m, offA, lenA, offB, lenB, oldBare, newBare, runsOff, numBuf, outBase);
   return utf8Decoder.decode(new Uint8Array(mem.buffer, outBase, outLen));
 }
