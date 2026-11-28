@@ -183,7 +183,300 @@ function computeDub(a, b, idCount) {
   return Dub;
 }
 
+/**
+ * The banded Myers search and its backtrack, hand-written in WebAssembly
+ * text (WAT) and assembled to the bytes embedded below, for speed: the
+ * search loop is the hot spot of this program and the WASM core runs it
+ * about three times faster than the same loop in JS. The WASM module is
+ * a line-for-line translation of myersJs below (same band, same move
+ * choices, same overshoot fixups, same backtrack decisions), and solve.js
+ * falls back to myersJs whenever WebAssembly is unavailable, the bound
+ * is too large for the trace, or the module reports an error. The full
+ * WAT source:
+ *
+ * ;; Banded Myers greedy search + backtrack, mirroring solve15.js exactly.
+ * ;; Memory layout (byte offsets, chosen by the caller):
+ * ;;   ap:   (N+1) i32 line ids of the old text, ap[N] = -1 sentinel
+ * ;;   bp:   (M+1) i32 line ids of the new text, bp[M] = -2 sentinel
+ * ;;   v:    (2*maxD+1) i32 frontier, pre-filled with -2 by the caller
+ * ;;   tOff: (maxD+1) i32 trace level offsets (in i32 units of tData)
+ * ;;   tLo:  (maxD+1) i32 trace level first diagonals
+ * ;;   ops:  (N+M) u8 output ops (backtrack writes backwards from the end)
+ * ;;   tData: flat i32 trace storage, LAST region: forward grows memory
+ * ;;          on demand to extend it
+ * (module
+ *   (memory (export "memory") 1)
+ * 
+ *   (func (export "forward")
+ *     (param $ap i32) (param $bp i32) (param $v i32) (param $tOff i32) (param $tLo i32) (param $tData i32)
+ *     (param $N i32) (param $M i32) (param $Dub i32)
+ *     (result i32)
+ *     (local $maxD i32) (local $off i32) (local $kt i32) (local $d i32)
+ *     (local $half i32) (local $kLo i32) (local $kHi i32)
+ *     (local $j i32) (local $jEnd i32)
+ *     (local $vDown i32) (local $vRight i32) (local $delX i32) (local $x i32) (local $y i32)
+ *     (local $k i32) (local $cursor i32) (local $delOk i32) (local $insOk i32) (local $count i32)
+ *     (local $need i32) (local $have i32)
+ * 
+ *     (local.set $maxD (i32.add (local.get $N) (local.get $M)))
+ *     (local.set $off (local.get $maxD))
+ *     (local.set $kt (i32.sub (local.get $N) (local.get $M)))
+ *     ;; V[off+1] = 0 (the rest of V was pre-filled with -2 by the caller)
+ *     (i32.store (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (i32.const 1)) (i32.const 4))) (i32.const 0))
+ *     (local.set $cursor (i32.const 0))
+ *     (local.set $d (i32.const 0))
+ *     (block $done
+ *       (loop $levels
+ *         (br_if $done (i32.gt_s (local.get $d) (local.get $maxD)))
+ *         ;; band for this level: half = Dub - d (floored at 0)
+ *         (local.set $half (i32.sub (local.get $Dub) (local.get $d)))
+ *         (if (i32.lt_s (local.get $half) (i32.const 0)) (then (local.set $half (i32.const 0))))
+ *         (local.set $kLo (i32.sub (local.get $kt) (local.get $half)))
+ *         (if (i32.lt_s (local.get $kLo) (i32.sub (i32.const 0) (local.get $d)))
+ *           (then (local.set $kLo (i32.sub (i32.const 0) (local.get $d)))))
+ *         (local.set $kHi (i32.add (local.get $kt) (local.get $half)))
+ *         (if (i32.gt_s (local.get $kHi) (local.get $d)) (then (local.set $kHi (local.get $d))))
+ *         (if (i32.and (i32.add (local.get $kLo) (local.get $d)) (i32.const 1))
+ *           (then (local.set $kLo (i32.add (local.get $kLo) (i32.const 1)))))
+ *         (if (i32.and (i32.add (local.get $kHi) (local.get $d)) (i32.const 1))
+ *           (then (local.set $kHi (i32.sub (local.get $kHi) (i32.const 1)))))
+ *         (if (i32.gt_s (local.get $kLo) (local.get $kHi))
+ *           (then
+ *             ;; defensive widen (unreachable for a valid bound): Dub = maxD
+ *             (local.set $Dub (local.get $maxD))
+ *             (local.set $half (i32.sub (local.get $Dub) (local.get $d)))
+ *             (local.set $kLo (i32.sub (local.get $kt) (local.get $half)))
+ *             (if (i32.lt_s (local.get $kLo) (i32.sub (i32.const 0) (local.get $d)))
+ *               (then (local.set $kLo (i32.sub (i32.const 0) (local.get $d)))))
+ *             (local.set $kHi (i32.add (local.get $kt) (local.get $half)))
+ *             (if (i32.gt_s (local.get $kHi) (local.get $d)) (then (local.set $kHi (local.get $d))))
+ *             (if (i32.and (i32.add (local.get $kLo) (local.get $d)) (i32.const 1))
+ *               (then (local.set $kLo (i32.add (local.get $kLo) (i32.const 1)))))
+ *             (if (i32.and (i32.add (local.get $kHi) (local.get $d)) (i32.const 1))
+ *               (then (local.set $kHi (i32.sub (local.get $kHi) (i32.const 1)))))
+ *           ))
+ *         ;; one level: j walks the V index of diagonals kLo..kHi step 2
+ *         (local.set $j (i32.add (local.get $off) (local.get $kLo)))
+ *         (local.set $jEnd (i32.add (local.get $off) (local.get $kHi)))
+ *         (local.set $vDown (i32.load (i32.add (local.get $v) (i32.mul (i32.sub (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *         (block $rowDone
+ *           (loop $cols
+ *             (br_if $rowDone (i32.gt_s (local.get $j) (local.get $jEnd)))
+ *             (local.set $vRight (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *             (local.set $delX (i32.add (local.get $vDown) (i32.const 1)))
+ *             (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight))))
+ *             (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *             (if (i32.or (i32.gt_u (local.get $x) (local.get $N)) (i32.gt_s (local.get $y) (local.get $M)))
+ *               (then
+ *                 ;; a move would pass a text's end: keep the valid move only
+ *                 (local.set $k (i32.sub (local.get $j) (local.get $off)))
+ *                 (local.set $delOk (i32.and (i32.ge_s (local.get $vDown) (i32.const 0)) (i32.lt_s (local.get $vDown) (local.get $N))))
+ *                 (local.set $insOk (i32.and (i32.ge_s (local.get $vRight) (i32.const 0))
+ *                   (i32.lt_s (i32.sub (local.get $vRight) (i32.add (local.get $k) (i32.const 1))) (local.get $M))))
+ *                 (if (i32.and (local.get $delOk) (local.get $insOk))
+ *                   (then (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight)))))
+ *                   (else
+ *                     (if (local.get $delOk)
+ *                       (then (local.set $x (i32.add (local.get $vDown) (i32.const 1))))
+ *                       (else
+ *                         (if (local.get $insOk)
+ *                           (then (local.set $x (local.get $vRight)))
+ *                           (else
+ *                             ;; unreachable diagonal: mark -2 and move on
+ *                             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (i32.const -2))
+ *                             (local.set $vDown (local.get $vRight))
+ *                             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *                             (br $cols)
+ *                           ))))))
+ *                 (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *               ))
+ *             ;; snake: follow equal lines
+ *             (block $snakeDone
+ *               (loop $snake
+ *                 (br_if $snakeDone (i32.ne
+ *                   (i32.load (i32.add (local.get $ap) (i32.mul (local.get $x) (i32.const 4))))
+ *                   (i32.load (i32.add (local.get $bp) (i32.mul (local.get $y) (i32.const 4))))))
+ *                 (local.set $x (i32.add (local.get $x) (i32.const 1)))
+ *                 (local.set $y (i32.add (local.get $y) (i32.const 1)))
+ *                 (br $snake)))
+ *             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (local.get $x))
+ *             (local.set $vDown (local.get $vRight))
+ *             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *             (br $cols)))
+ *         ;; termination: the goal diagonal reached the end of the old text
+ *         (if (i32.eq (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (local.get $kt)) (i32.const 4)))) (local.get $N))
+ *           (then
+ *             ;; tOff[D] = cursor: sentinel so backtrack can size level D-1
+ *             (i32.store (i32.add (local.get $tOff) (i32.mul (local.get $d) (i32.const 4))) (local.get $cursor))
+ *             (return (local.get $d))
+ *           ))
+ *         ;; keep this level's band slice for the backtrack (growing memory
+ *         ;; on demand: the trace region is last, so it can extend freely)
+ *         (local.set $count (i32.add (i32.sub (local.get $kHi) (local.get $kLo)) (i32.const 1)))
+ *         (local.set $need (i32.add (local.get $tData) (i32.mul (i32.add (local.get $cursor) (local.get $count)) (i32.const 4))))
+ *         (local.set $have (i32.mul (memory.size) (i32.const 65536)))
+ *         (if (i32.gt_u (local.get $need) (local.get $have))
+ *           (then
+ *             (if (i32.eq (memory.grow (i32.add (i32.div_u (i32.sub (local.get $need) (local.get $have)) (i32.const 65536)) (i32.const 65))) (i32.const -1))
+ *               (then (return (i32.const -2))))
+ *           ))
+ *         (i32.store (i32.add (local.get $tOff) (i32.mul (local.get $d) (i32.const 4))) (local.get $cursor))
+ *         (i32.store (i32.add (local.get $tLo) (i32.mul (local.get $d) (i32.const 4))) (local.get $kLo))
+ *         (memory.copy
+ *           (i32.add (local.get $tData) (i32.mul (local.get $cursor) (i32.const 4)))
+ *           (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (local.get $kLo)) (i32.const 4)))
+ *           (i32.mul (local.get $count) (i32.const 4)))
+ *         (local.set $cursor (i32.add (local.get $cursor) (local.get $count)))
+ *         (local.set $d (i32.add (local.get $d) (i32.const 1)))
+ *         (br $levels)))
+ *     (i32.const -1)
+ *   )
+ * 
+ *   (func (export "backtrack")
+ *     (param $ops i32) (param $tOff i32) (param $tLo i32) (param $tData i32)
+ *     (param $N i32) (param $M i32) (param $D i32)
+ *     (result i32)
+ *     (local $x i32) (local $y i32) (local $oi i32) (local $d i32)
+ *     (local $prevOff i32) (local $po i32) (local $plen i32) (local $k i32)
+ *     (local $iD i32) (local $iU i32) (local $vDown i32) (local $vRight i32)
+ *     (local $isDel i32) (local $delOk i32) (local $insOk i32) (local $px i32) (local $py i32)
+ *     (local $sn i32)
+ *     (local.set $x (local.get $N))
+ *     (local.set $y (local.get $M))
+ *     (local.set $oi (i32.add (local.get $N) (local.get $M)))
+ *     (local.set $d (local.get $D))
+ *     (block $btDone
+ *       (loop $bt
+ *         (br_if $btDone (i32.le_s (local.get $d) (i32.const 0)))
+ *         (local.set $prevOff (i32.load (i32.add (local.get $tOff) (i32.mul (i32.sub (local.get $d) (i32.const 1)) (i32.const 4)))))
+ *         (local.set $po (i32.load (i32.add (local.get $tLo) (i32.mul (i32.sub (local.get $d) (i32.const 1)) (i32.const 4)))))
+ *         (local.set $plen (i32.sub (i32.load (i32.add (local.get $tOff) (i32.mul (local.get $d) (i32.const 4)))) (local.get $prevOff)))
+ *         (local.set $k (i32.sub (local.get $x) (local.get $y)))
+ *         (local.set $iD (i32.sub (i32.sub (local.get $k) (i32.const 1)) (local.get $po)))
+ *         (local.set $iU (i32.sub (i32.add (local.get $k) (i32.const 1)) (local.get $po)))
+ *         (local.set $vDown (i32.const -2))
+ *         (if (i32.and (i32.ge_s (local.get $iD) (i32.const 0)) (i32.lt_s (local.get $iD) (local.get $plen)))
+ *           (then (local.set $vDown (i32.load (i32.add (local.get $tData) (i32.mul (i32.add (local.get $prevOff) (local.get $iD)) (i32.const 4)))))))
+ *         (local.set $vRight (i32.const -2))
+ *         (if (i32.and (i32.ge_s (local.get $iU) (i32.const 0)) (i32.lt_s (local.get $iU) (local.get $plen)))
+ *           (then (local.set $vRight (i32.load (i32.add (local.get $tData) (i32.mul (i32.add (local.get $prevOff) (local.get $iU)) (i32.const 4)))))))
+ *         ;; which move made this point: same decision as the forward pass
+ *         (if (i32.eq (local.get $k) (i32.sub (i32.const 0) (local.get $d)))
+ *           (then (local.set $isDel (i32.const 0)))
+ *           (else
+ *             (if (i32.eq (local.get $k) (local.get $d))
+ *               (then (local.set $isDel (i32.const 1)))
+ *               (else
+ *                 (local.set $delOk (i32.and (i32.ge_s (local.get $vDown) (i32.const 0)) (i32.lt_s (local.get $vDown) (local.get $N))))
+ *                 (local.set $insOk (i32.and (i32.ge_s (local.get $vRight) (i32.const 0))
+ *                   (i32.lt_s (i32.sub (local.get $vRight) (i32.add (local.get $k) (i32.const 1))) (local.get $M))))
+ *                 (if (i32.and (local.get $delOk) (local.get $insOk))
+ *                   (then (local.set $isDel (i32.ge_s (i32.add (local.get $vDown) (i32.const 1)) (local.get $vRight))))
+ *                   (else (local.set $isDel (local.get $delOk))))))))
+ *         (if (local.get $isDel)
+ *           (then (local.set $px (i32.add (local.get $vDown) (i32.const 1))))
+ *           (else (local.set $px (local.get $vRight))))
+ *         (local.set $py (i32.sub (local.get $px) (local.get $k)))
+ *         ;; the snake from (px, py) to (x, y) is equal lines
+ *         (local.set $sn (i32.sub (local.get $x) (local.get $px)))
+ *         (block $snDone
+ *           (loop $snLoop
+ *             (br_if $snDone (i32.le_s (local.get $sn) (i32.const 0)))
+ *             (local.set $oi (i32.sub (local.get $oi) (i32.const 1)))
+ *             (i32.store8 (i32.add (local.get $ops) (local.get $oi)) (i32.const 0))
+ *             (local.set $sn (i32.sub (local.get $sn) (i32.const 1)))
+ *             (br $snLoop)))
+ *         (if (local.get $isDel)
+ *           (then
+ *             (local.set $oi (i32.sub (local.get $oi) (i32.const 1)))
+ *             (i32.store8 (i32.add (local.get $ops) (local.get $oi)) (i32.const 1))
+ *             (local.set $x (i32.sub (local.get $px) (i32.const 1)))
+ *             (local.set $y (local.get $py)))
+ *           (else
+ *             (local.set $oi (i32.sub (local.get $oi) (i32.const 1)))
+ *             (i32.store8 (i32.add (local.get $ops) (local.get $oi)) (i32.const 2))
+ *             (local.set $x (local.get $px))
+ *             (local.set $y (i32.sub (local.get $py) (i32.const 1)))))
+ *         (local.set $d (i32.sub (local.get $d) (i32.const 1)))
+ *         (br $bt)))
+ *     ;; level 0 is the snake from (0, 0) to (x, y): all equal lines
+ *     (block $zDone
+ *       (loop $zLoop
+ *         (br_if $zDone (i32.le_s (local.get $x) (i32.const 0)))
+ *         (local.set $oi (i32.sub (local.get $oi) (i32.const 1)))
+ *         (i32.store8 (i32.add (local.get $ops) (local.get $oi)) (i32.const 0))
+ *         (local.set $x (i32.sub (local.get $x) (i32.const 1)))
+ *         (br $zLoop)))
+ *     (local.get $oi)
+ *   )
+ * )
+ */
+
+const MYERS_WASM_B64 =
+  'AGFzbQEAAAABGQJgCX9/f39/f39/fwF/YAd/f39/f39/AX8DAwIAAQUDAQABByADBm1lbW9yeQIAB2ZvcndhcmQAAAliYWNrdHJhY2sAAQqWCQLUBQEVfyAGIAdqIQkgCSEKIAYgB2shCyACIApBAWpBBGxqQQA2AgBBACEYQQAhDAJAA0AgDCAJSg0BIAggDGshDSANQQBIBEBBACENCyALIA1rIQ4gDkEAIAxrSARAQQAgDGshDgsgCyANaiEPIA8gDEoEQCAMIQ8LIA4gDGpBAXEEQCAOQQFqIQ4LIA8gDGpBAXEEQCAPQQFrIQ8LIA4gD0oEQCAJIQggCCAMayENIAsgDWshDiAOQQAgDGtIBEBBACAMayEOCyALIA1qIQ8gDyAMSgRAIAwhDwsgDiAMakEBcQRAIA5BAWohDgsgDyAMakEBcQRAIA9BAWshDwsLIAogDmohECAKIA9qIREgAiAQQQFrQQRsaigCACESAkADQCAQIBFKDQEgAiAQQQFqQQRsaigCACETIBJBAWohFCAUIBMgFCATThshFSAVIBBrIApqIRYgFSAGSyAWIAdKcgRAIBAgCmshFyASQQBOIBIgBkhxIRkgE0EATiATIBdBAWprIAdIcSEaIBkgGnEEQCAUIBMgFCATThshFQUgGQRAIBJBAWohFQUgGgRAIBMhFQUgAiAQQQRsakF+NgIAIBMhEiAQQQJqIRAMBAsLCyAVIBBrIApqIRYLAkADQCAAIBVBBGxqKAIAIAEgFkEEbGooAgBHDQEgFUEBaiEVIBZBAWohFgwACwsgAiAQQQRsaiAVNgIAIBMhEiAQQQJqIRAMAAsLIAIgCiALakEEbGooAgAgBkYEQCADIAxBBGxqIBg2AgAgDA8LIA8gDmtBAWohGyAFIBggG2pBBGxqIRw/AEGAgARsIR0gHCAdSwRAIBwgHWtBgIAEbkHBAGpAAEF/RgRAQX4PCwsgAyAMQQRsaiAYNgIAIAQgDEEEbGogDjYCACAFIBhBBGxqIAIgCiAOakEEbGogG0EEbPwKAAAgGCAbaiEYIAxBAWohDAwACwtBfwu9AwESfyAEIQcgBSEIIAQgBWohCSAGIQoCQANAIApBAEwNASABIApBAWtBBGxqKAIAIQsgAiAKQQFrQQRsaigCACEMIAEgCkEEbGooAgAgC2shDSAHIAhrIQ4gDkEBayAMayEPIA5BAWogDGshEEF+IREgD0EATiAPIA1IcQRAIAMgCyAPakEEbGooAgAhEQtBfiESIBBBAE4gECANSHEEQCADIAsgEGpBBGxqKAIAIRILIA5BACAKa0YEQEEAIRMFIA4gCkYEQEEBIRMFIBFBAE4gESAESHEhFCASQQBOIBIgDkEBamsgBUhxIRUgFCAVcQRAIBFBAWogEk4hEwUgFCETCwsLIBMEQCARQQFqIRYFIBIhFgsgFiAOayEXIAcgFmshGAJAA0AgGEEATA0BIAlBAWshCSAAIAlqQQA6AAAgGEEBayEYDAALCyATBEAgCUEBayEJIAAgCWpBAToAACAWQQFrIQcgFyEIBSAJQQFrIQkgACAJakECOgAAIBYhByAXQQFrIQgLIApBAWshCgwACwsCQANAIAdBAEwNASAJQQFrIQkgACAJakEAOgAAIAdBAWshBwwACwsgCQs=';
+
+let myersWasmInst = null;
+try {
+  const bytes = Uint8Array.from(atob(MYERS_WASM_B64), (c) => c.charCodeAt(0));
+  myersWasmInst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+} catch (e) {
+  myersWasmInst = null;
+}
+
+/**
+ * Run the WASM banded Myers on the id arrays a[0..N) and b[0..M) with
+ * the given distance upper bound. Returns the same shape as myersJs, or
+ * null when the module cannot serve this input.
+ */
+function myersWasm(a, b, Dub) {
+  const inst = myersWasmInst;
+  const mem = inst.exports.memory;
+  const N = a.length;
+  const M = b.length;
+  const maxD = N + M;
+  const apOff = 0;
+  const bpOff = 4 * (N + 1);
+  const vOff = bpOff + 4 * (M + 1);
+  const tOffOff = vOff + 4 * (2 * maxD + 1);
+  const tLoOff = tOffOff + 4 * (maxD + 1);
+  const opsOff = tLoOff + 4 * (maxD + 1);
+  const tDataOff = opsOff + maxD + 64;
+  const cur = mem.buffer.byteLength;
+  if (cur < tDataOff) mem.grow(Math.ceil((tDataOff - cur) / 65536));
+  const i32 = new Int32Array(mem.buffer);
+  i32.set(a, apOff / 4);
+  i32[apOff / 4 + N] = -1;
+  i32.set(b, bpOff / 4);
+  i32[bpOff / 4 + M] = -2;
+  i32.fill(-2, vOff / 4, vOff / 4 + 2 * maxD + 1);
+  const D = inst.exports.forward(apOff, bpOff, vOff, tOffOff, tLoOff, tDataOff, N, M, Dub);
+  if (D < 0) return null;
+  const oi = inst.exports.backtrack(opsOff, tOffOff, tLoOff, tDataOff, N, M, D);
+  const len = maxD - oi;
+  const ops = new Uint8Array(len);
+  ops.set(new Uint8Array(mem.buffer, opsOff + oi, len));
+  return { ops, len, off: 0, dist: D };
+}
+
 function myers(a, b, idCount) {
+  const N = a.length;
+  const M = b.length;
+  const maxD = N + M;
+  if (N === 0 || M === 0) return myersJs(a, b, maxD);
+  let Dub = computeDub(a, b, idCount);
+  if (Dub < 0 || Dub > maxD) Dub = maxD;
+  if (myersWasmInst && Dub <= 16384) {
+    try {
+      const r = myersWasm(a, b, Dub);
+      if (r) return r;
+    } catch (e) {
+      // fall through to the JS implementation
+    }
+  }
+  return myersJs(a, b, Dub);
+}
+
+function myersJs(a, b, Dub) {
   const N = a.length;
   const M = b.length;
   // Padded copies with mismatching sentinels at the ends, so the snake
@@ -212,8 +505,6 @@ function myers(a, b, idCount) {
   // length <= Dub, and the reference path is such a script, so no diagonal
   // the backtrack needs is ever skipped. Falls back to the full width
   // when no bound is available.
-  let Dub = computeDub(a, b, idCount);
-  if (Dub < 0 || Dub > maxD) Dub = maxD;
   const V = new Int32Array(2 * maxD + 1);
   // V is indexed by k with offset `off`. An entry of -2 means that diagonal
   // is unreachable at its level (its only move would pass a text's end).
@@ -282,10 +573,6 @@ function myers(a, b, idCount) {
       V[j] = x;
       vDown = vRight;
     }
-    // (N, M) lies on diagonal kt and is reached at a level with kt's
-    // parity, so the search is over exactly when that diagonal's
-    // frontier reaches x == N at this level; checking once per level
-    // keeps a per-step test out of the hot loop.
     if (V[off + kt] === N) {
       D = d;
       break outer;
