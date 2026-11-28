@@ -2,9 +2,10 @@
 // competition kit's RULES.txt (the task paragraph). No code is copied from
 // any reference implementation.
 //
-// Algorithm: split each text into lines (a line keeps its trailing "\n";
-// a last line with no "\n" is a line too, and differs from the same text
-// with one), intern the lines to integer ids, keep the common prefix and
+// Algorithm: split each text into line pieces on "\n" (a line is a piece
+// plus whether it carries the newline; a last piece with no newline is a
+// line too, and differs from the same piece with one), intern the lines
+// to integer ids, keep the common prefix and
 // suffix of lines, run Myers's greedy search on the middle (furthest
 // reaching path per diagonal, deletion preferred when a deletion and an
 // insertion reach the same point, no move past either text's end, no edge
@@ -15,21 +16,19 @@
 // line whose text ends with no newline. Within a run of changes the
 // deletions are listed before the insertions.
 
-/** Split a text into lines, each keeping its trailing "\n" when it has one. */
-function splitLines(text) {
-  const lines = [];
-  let start = 0;
-  const len = text.length;
-  while (start < len) {
-    const idx = text.indexOf('\n', start);
-    if (idx === -1) {
-      lines.push(text.slice(start));
-      break;
-    }
-    lines.push(text.slice(start, idx + 1));
-    start = idx + 1;
+/**
+ * Split a text into line pieces on "\n" (the newline itself is not kept):
+ * the piece count, and whether the text ends with a newline (when it does
+ * not, its last piece is a line with no trailing newline, which is a
+ * different line from the same piece with one).
+ */
+function prepText(text) {
+  if (text.length === 0) return { pieces: [], count: 0, lastNl: true };
+  const pieces = text.split('\n');
+  if (text.charCodeAt(text.length - 1) === 10) {
+    return { pieces, count: pieces.length - 1, lastNl: true };
   }
-  return lines;
+  return { pieces, count: pieces.length, lastNl: false };
 }
 
 /**
@@ -45,6 +44,16 @@ function splitLines(text) {
 function myers(a, b) {
   const N = a.length;
   const M = b.length;
+  // Padded copies with mismatching sentinels at the ends, so the snake
+  // loop needs no bounds checks: ap[N] = -1 and bp[M] = -2 never equal
+  // a line id (ids are >= 0) and never equal each other, so a snake stops
+  // exactly at either text's end.
+  const ap = new Int32Array(N + 1);
+  ap.set(a);
+  ap[N] = -1;
+  const bp = new Int32Array(M + 1);
+  bp.set(b);
+  bp[M] = -2;
   if (N === 0) {
     const ops = new Uint8Array(M).fill(2);
     return { ops, len: M, off: 0, dist: M };
@@ -68,18 +77,20 @@ function myers(a, b) {
   outer: for (let d = 0; d <= maxD; d++) {
     // The deletion predecessor of diagonal k is the insertion predecessor
     // of diagonal k-2, so it is carried forward instead of re-read.
-    let j = off - d; // V index of diagonal k, stepped by 2
+    // The loop steps the V index j (= k + off) directly; y = x - j + off.
+    let j = off - d;
+    const jEnd = off + d;
     let vDown = V[j - 1]; // sentinel -2 for k = -d
-    for (let k = -d; k <= d; k += 2, j += 2) {
+    for (; j <= jEnd; j += 2) {
       const vRight = V[j + 1];
       const delX = vDown + 1;
       let x = delX >= vRight ? delX : vRight;
-      let y = x - k;
-      if (x < 0 || x > N || y > M) {
+      let y = x - j + off;
+      if ((x >>> 0) > N || y > M) {
         // A move would pass a text's end (or no move can reach here):
         // take the valid move alone, or mark the diagonal unreachable.
         const delOk = vDown >= 0 && vDown < N;
-        const insOk = vRight >= 0 && vRight - (k + 1) < M;
+        const insOk = vRight >= 0 && vRight - (j - off + 1) < M;
         if (delOk && insOk) {
           x = delX >= vRight ? delX : vRight;
         } else if (delOk) {
@@ -91,9 +102,9 @@ function myers(a, b) {
           vDown = vRight;
           continue;
         }
-        y = x - k;
+        y = x - j + off;
       }
-      while (x < N && y < M && a[x] === b[y]) {
+      while (ap[x] === bp[y]) {
         x++;
         y++;
       }
@@ -159,20 +170,22 @@ function myers(a, b) {
 }
 
 /** One patch line: the prefix and the line; a bare line gets "\n%\n" after it. */
-function emitLine(out, prefix, line, bare) {
-  out.push(prefix + line);
-  if (bare) out.push('\n%\n');
+function emitLine(out, prefix, piece, hasNl) {
+  if (hasNl) out.push(prefix, piece, '\n');
+  else out.push(prefix, piece, '\n%\n');
 }
 
 export function run(input) {
-  const oldText = input.old;
-  const newText = input.new;
-  const oldLines = splitLines(oldText);
-  const newLines = splitLines(newText);
-  const n = oldLines.length;
-  const m = newLines.length;
+  const oldPrep = prepText(input.old);
+  const newPrep = prepText(input.new);
+  const oldLines = oldPrep.pieces;
+  const newLines = newPrep.pieces;
+  const n = oldPrep.count;
+  const m = newPrep.count;
 
-  // Intern lines to ids (one map per case, so nothing is shared between cases).
+  // Intern line pieces to ids (one map per case, so nothing is shared
+  // between cases). A line's id is 2 * pieceId + hasNl: the same piece
+  // with and without its trailing newline is a different line.
   const map = new Map();
   let nextId = 0;
   const a = new Int32Array(n);
@@ -183,7 +196,7 @@ export function run(input) {
       id = nextId++;
       map.set(s, id);
     }
-    a[i] = id;
+    a[i] = id * 2 + (i === n - 1 && !oldPrep.lastNl ? 0 : 1);
   }
   const b = new Int32Array(m);
   for (let j = 0; j < m; j++) {
@@ -193,7 +206,7 @@ export function run(input) {
       id = nextId++;
       map.set(s, id);
     }
-    b[j] = id;
+    b[j] = id * 2 + (j === m - 1 && !newPrep.lastNl ? 0 : 1);
   }
 
   // Common prefix and suffix of lines.
@@ -263,8 +276,8 @@ export function run(input) {
     hunks.push([r]);
   }
 
-  const oldBare = n > 0 && !oldText.endsWith('\n');
-  const newBare = m > 0 && !newText.endsWith('\n');
+  const oldLastNl = oldPrep.lastNl;
+  const newLastNl = newPrep.lastNl;
 
   const out = [];
   out.push(`makefun-diff/1 old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`);
@@ -283,7 +296,7 @@ export function run(input) {
     let ci = hOldStart;
     let cj = hNewStart;
     const emitEq = () => {
-      emitLine(out, '=', oldLines[ci], oldBare && ci === n - 1);
+      emitLine(out, '=', oldLines[ci], ci < n - 1 || oldLastNl);
       ci++;
       cj++;
     };
@@ -292,11 +305,11 @@ export function run(input) {
       const r = hunk[ri];
       // Within a run, deletions are listed before insertions.
       for (let t = 0; t < r.del; t++) {
-        emitLine(out, '-', oldLines[ci], oldBare && ci === n - 1);
+        emitLine(out, '-', oldLines[ci], ci < n - 1 || oldLastNl);
         ci++;
       }
       for (let t = 0; t < r.ins; t++) {
-        emitLine(out, '+', newLines[cj], newBare && cj === m - 1);
+        emitLine(out, '+', newLines[cj], cj < m - 1 || newLastNl);
         cj++;
       }
       if (ri + 1 < hunk.length) {
