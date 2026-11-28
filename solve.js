@@ -19,6 +19,17 @@
 // distance built from unique-line anchors (an exact segment-distance
 // sum, hence a genuine script length), which skips provably useless
 // diagonals without changing the path found.
+// diagonals without changing the path found.
+//
+// Implementation: the whole pipeline runs in a hand-written WebAssembly
+// module (its WAT source is embedded below): the texts are UTF-8 encoded,
+// split and interned on their bytes (UTF-8 is injective, so byte equality
+// is line equality), trimmed, bounded, searched, backtracked, and the
+// patch text itself is written by the module; JS only decodes it. The
+// pure-JS implementation of the same algorithm (with the earlier,
+// search-only WebAssembly core) stays as a fallback for inputs the
+// pipeline cannot serve (ill-formed strings, empty middles, oversized
+// bounds) and for environments without WebAssembly.
 
 /**
  * Split a text into line pieces on "\n" (the newline itself is not kept):
@@ -643,7 +654,7 @@ function emitLine(out, prefix, piece, hasNl) {
   else out.push(prefix + piece + '\n%\n');
 }
 
-export function run(input) {
+function runV5(input) {
   const oldPrep = prepText(input.old);
   const newPrep = prepText(input.new);
   const oldLines = oldPrep.pieces;
@@ -686,6 +697,15 @@ export function run(input) {
   const M = m - p - s;
 
   const mid = myers(a.subarray(p, n - s), b.subarray(p, m - s), nextId * 2);
+
+  return emitPatch(oldPrep, newPrep, mid, p, s);
+}
+
+function emitPatch(oldPrep, newPrep, mid, p, s) {
+  const oldLines = oldPrep.pieces;
+  const newLines = newPrep.pieces;
+  const n = oldPrep.count;
+  const m = newPrep.count;
 
   // Full op list: prefix equals, middle ops, suffix equals.
   const totalOps = p + mid.len + s;
@@ -789,4 +809,1006 @@ export function run(input) {
     for (let t = 0; t < after; t++) emitEq();
   }
   return out.join('');
+}
+
+
+/**
+ * The full pipeline in WebAssembly: the texts are UTF-8 encoded (a
+ * native, exact operation for well-formed strings) and the module
+ * splits them into lines, interns the lines to ids on their bytes
+ * (UTF-8 is injective, so byte equality is string equality), trims the
+ * common prefix and suffix, computes the anchor distance bound, and
+ * runs the same banded Myers search and backtrack as the first module.
+ * The module also writes the patch text; JS only decodes it.
+ * Any input the pipeline cannot serve (ill-formed strings, an
+ * empty middle, an oversized bound, a module error) falls back to
+ * runV5 above. The module's WAT source:
+ *
+ * ;; Pipeline core for solve.js: text splitting + line interning + the
+ * ;; anchor distance bound, plus the banded Myers search and backtrack
+ * ;; (the search functions are shared with myers.wat). All line identity
+ * ;; work runs on the UTF-8 bytes of the texts: UTF-8 encoding is
+ * ;; injective, so byte equality of lines is exactly string equality.
+ * ;; Memory layout is chosen by the caller (byte offsets as parameters).
+ * (module
+ *   (memory (export "memory") 1)
+ *   ;; Constant output fragments (offsets in the header comment of emit).
+ *   (data (i32.const 0) "makefun-diff/1 old= new= hunks= deleted= inserted=%\n@ ")
+ *   (global $nextId (mut i32) (i32.const 0))
+ * 
+ *   ;; Byte equality of two memory ranges (word-wise bulk, byte tail).
+ *   (func $memeq (param $p1 i32) (param $p2 i32) (param $len i32) (result i32)
+ *     (local $i i32) (local $w i32)
+ *     (local.set $w (i32.and (local.get $len) (i32.const -4)))
+ *     (block $done
+ *       (loop $lp
+ *         (br_if $done (i32.ge_u (local.get $i) (local.get $w)))
+ *         (if (i32.ne (i32.load (i32.add (local.get $p1) (local.get $i))) (i32.load (i32.add (local.get $p2) (local.get $i))))
+ *           (then (return (i32.const 0))))
+ *         (local.set $i (i32.add (local.get $i) (i32.const 4)))
+ *         (br $lp)))
+ *     (block $done2
+ *       (loop $lp2
+ *         (br_if $done2 (i32.ge_u (local.get $i) (local.get $len)))
+ *         (if (i32.ne (i32.load8_u (i32.add (local.get $p1) (local.get $i))) (i32.load8_u (i32.add (local.get $p2) (local.get $i))))
+ *           (then (return (i32.const 0))))
+ *         (local.set $i (i32.add (local.get $i) (i32.const 1)))
+ *         (br $lp2)))
+ *     (i32.const 1))
+ * 
+ *   ;; Fast word-mixing hash of a byte range (internal to one run only).
+ *   (func $hash (param $p i32) (param $len i32) (result i32)
+ *     (local $h i32) (local $i i32) (local $w i32)
+ *     (local.set $h (i32.xor (i32.const 2166136261) (local.get $len)))
+ *     (local.set $w (i32.and (local.get $len) (i32.const -4)))
+ *     (block $done
+ *       (loop $lp
+ *         (br_if $done (i32.ge_u (local.get $i) (local.get $w)))
+ *         (local.set $h (i32.mul (i32.xor (local.get $h) (i32.load (i32.add (local.get $p) (local.get $i)))) (i32.const 16777619)))
+ *         (local.set $i (i32.add (local.get $i) (i32.const 4)))
+ *         (br $lp)))
+ *     (block $done2
+ *       (loop $lp2
+ *         (br_if $done2 (i32.ge_u (local.get $i) (local.get $len)))
+ *         (local.set $h (i32.mul (i32.xor (local.get $h) (i32.load8_u (i32.add (local.get $p) (local.get $i)))) (i32.const 16777619)))
+ *         (local.set $i (i32.add (local.get $i) (i32.const 1)))
+ *         (br $lp2)))
+ *     (i32.xor (local.get $h) (i32.shr_u (local.get $h) (i32.const 13))))
+ * 
+ *   ;; Lines in one text: 0 for empty, else newline count + (ends with
+ *   ;; newline ? 0 : 1). The scan works a word at a time: for
+ *   ;; t = word ^ 0x0A0A0A0A, a byte of t is zero exactly where the word
+ *   ;; has a newline, and ~(((t & 0x7F7F7F7F) + 0x7F7F7F7F) | t) has the
+ *   ;; high bit set exactly at those bytes (the masked add cannot carry
+ *   ;; between bytes, so this is exact per byte).
+ *   (func $countText (param $base i32) (param $len i32) (result i32)
+ *     (local $i i32) (local $c i32) (local $t i32)
+ *     (if (i32.eqz (local.get $len)) (then (return (i32.const 0))))
+ *     (block $done
+ *       (loop $lp
+ *         (br_if $done (i32.gt_u (i32.add (local.get $i) (i32.const 4)) (local.get $len)))
+ *         (local.set $t (i32.xor (i32.load (i32.add (local.get $base) (local.get $i))) (i32.const 168430090)))
+ *         (local.set $c (i32.add (local.get $c) (i32.popcnt (i32.and (i32.xor (i32.or (i32.add (i32.and (local.get $t) (i32.const 2139062143)) (i32.const 2139062143)) (local.get $t)) (i32.const -1)) (i32.const -2139062144)))))
+ *         (local.set $i (i32.add (local.get $i) (i32.const 4)))
+ *         (br $lp)))
+ *     (block $done2
+ *       (loop $lp2
+ *         (br_if $done2 (i32.ge_u (local.get $i) (local.get $len)))
+ *         (if (i32.eq (i32.load8_u (i32.add (local.get $base) (local.get $i))) (i32.const 10))
+ *           (then (local.set $c (i32.add (local.get $c) (i32.const 1)))))
+ *         (local.set $i (i32.add (local.get $i) (i32.const 1)))
+ *         (br $lp2)))
+ *     (if (i32.eq (i32.load8_u (i32.add (local.get $base) (i32.sub (local.get $len) (i32.const 1)))) (i32.const 10))
+ *       (then (return (local.get $c))))
+ *     (i32.add (local.get $c) (i32.const 1)))
+ * 
+ *   (func (export "countLines") (param $inOld i32) (param $lenOld i32) (param $inNew i32) (param $lenNew i32) (result i32)
+ *     (i32.add (call $countText (local.get $inOld) (local.get $lenOld)) (call $countText (local.get $inNew) (local.get $lenNew))))
+ * 
+ *   ;; Split one text into lines and intern them (hash and table probe
+ *   ;; inlined); writes ids (2*piece+hasNl), absolute line start pointers
+ *   ;; and line lengths; ends with the sentinel. The newline scan works a
+ *   ;; word at a time with the exact per-byte mask described above; the
+ *   ;; line hash samples the first, middle and last words of the line and
+ *   ;; every table hit is verified byte for byte, so distinct lines never
+ *   ;; share an id.
+ *   (func $splitText (param $base i32) (param $len i32) (param $ids i32) (param $offs i32) (param $lens i32)
+ *                    (param $htId i32) (param $htPtr i32) (param $htLen i32) (param $mask i32) (param $sentinel i32) (result i32)
+ *     (local $pos i32) (local $start i32) (local $end i32) (local $hasNl i32) (local $idx i32)
+ *     (local $ll i32) (local $h i32) (local $bi i32) (local $w i32) (local $t i32)
+ *     (local $slot i32) (local $soff i32) (local $hid i32) (local $pid i32) (local $abs i32)
+ *     (block $outerDone
+ *       (loop $outer
+ *         (br_if $outerDone (i32.ge_u (local.get $start) (local.get $len)))
+ *         ;; find the end of this line: first newline at/after start
+ *         (local.set $end (local.get $len))
+ *         (local.set $hasNl (i32.const 0))
+ *         (local.set $pos (local.get $start))
+ *         (block $scanDone
+ *           (loop $scanW
+ *             (br_if $scanDone (i32.gt_u (i32.add (local.get $pos) (i32.const 4)) (local.get $len)))
+ *             (local.set $t (i32.xor (i32.load (i32.add (local.get $base) (local.get $pos))) (i32.const 168430090)))
+ *             (local.set $w (i32.and (i32.xor (i32.or (i32.add (i32.and (local.get $t) (i32.const 2139062143)) (i32.const 2139062143)) (local.get $t)) (i32.const -1)) (i32.const -2139062144)))
+ *             (if (local.get $w)
+ *               (then
+ *                 (local.set $end (i32.add (local.get $pos) (i32.shr_u (i32.ctz (local.get $w)) (i32.const 3))))
+ *                 (local.set $hasNl (i32.const 1))
+ *                 (br $scanDone)))
+ *             (local.set $pos (i32.add (local.get $pos) (i32.const 4)))
+ *             (br $scanW)))
+ *         (if (i32.eqz (local.get $hasNl))
+ *           (then
+ *             (block $scanBDone
+ *               (loop $scanB
+ *                 (br_if $scanBDone (i32.ge_u (local.get $pos) (local.get $len)))
+ *                 (if (i32.eq (i32.load8_u (i32.add (local.get $base) (local.get $pos))) (i32.const 10))
+ *                   (then
+ *                     (local.set $end (local.get $pos))
+ *                     (local.set $hasNl (i32.const 1))
+ *                     (br $scanBDone)))
+ *                 (local.set $pos (i32.add (local.get $pos) (i32.const 1)))
+ *                 (br $scanB)))))
+ *         ;; intern the line [start, end)
+ *         (local.set $ll (i32.sub (local.get $end) (local.get $start)))
+ *         (local.set $abs (i32.add (local.get $base) (local.get $start)))
+ *         (if (i32.ge_u (local.get $ll) (i32.const 4))
+ *           (then
+ *             (local.set $h (i32.mul (i32.xor (i32.load (local.get $abs)) (local.get $ll)) (i32.const 16777619)))
+ *             (local.set $h (i32.mul (i32.xor (local.get $h) (i32.load (i32.add (local.get $abs) (i32.and (i32.shr_u (local.get $ll) (i32.const 1)) (i32.const -4))))) (i32.const 3266489917)))
+ *             (local.set $h (i32.mul (i32.xor (local.get $h) (i32.load (i32.add (local.get $abs) (i32.sub (local.get $ll) (i32.const 4))))) (i32.const 668265263))))
+ *           (else
+ *             (local.set $h (i32.xor (i32.const 2166136261) (local.get $ll)))
+ *             (local.set $bi (i32.const 0))
+ *             (block $hdone
+ *               (loop $hlp
+ *                 (br_if $hdone (i32.ge_u (local.get $bi) (local.get $ll)))
+ *                 (local.set $h (i32.mul (i32.xor (local.get $h) (i32.load8_u (i32.add (local.get $abs) (local.get $bi)))) (i32.const 16777619)))
+ *                 (local.set $bi (i32.add (local.get $bi) (i32.const 1)))
+ *                 (br $hlp)))))
+ *         (local.set $h (i32.xor (local.get $h) (i32.shr_u (local.get $h) (i32.const 13))))
+ *         (local.set $slot (i32.and (local.get $h) (local.get $mask)))
+ *         (block $found
+ *           (loop $probe
+ *             (local.set $soff (i32.shl (local.get $slot) (i32.const 2)))
+ *             (local.set $hid (i32.load (i32.add (local.get $htId) (local.get $soff))))
+ *             (if (i32.eq (local.get $hid) (i32.const -1))
+ *               (then
+ *                 (local.set $pid (global.get $nextId))
+ *                 (i32.store (i32.add (local.get $htId) (local.get $soff)) (local.get $pid))
+ *                 (i32.store (i32.add (local.get $htPtr) (local.get $soff)) (local.get $abs))
+ *                 (i32.store (i32.add (local.get $htLen) (local.get $soff)) (local.get $ll))
+ *                 (global.set $nextId (i32.add (global.get $nextId) (i32.const 1)))
+ *                 (br $found)))
+ *             (if (i32.and (i32.eq (i32.load (i32.add (local.get $htLen) (local.get $soff))) (local.get $ll))
+ *                          (call $memeq (i32.load (i32.add (local.get $htPtr) (local.get $soff))) (local.get $abs) (local.get $ll)))
+ *               (then
+ *                 (local.set $pid (local.get $hid))
+ *                 (br $found)))
+ *             (local.set $slot (i32.and (i32.add (local.get $slot) (i32.const 1)) (local.get $mask)))
+ *             (br $probe)))
+ *         (i32.store (i32.add (local.get $offs) (i32.mul (local.get $idx) (i32.const 4))) (local.get $abs))
+ *         (i32.store (i32.add (local.get $lens) (i32.mul (local.get $idx) (i32.const 4))) (local.get $ll))
+ *         (i32.store (i32.add (local.get $ids) (i32.mul (local.get $idx) (i32.const 4))) (i32.add (i32.mul (local.get $pid) (i32.const 2)) (local.get $hasNl)))
+ *         (local.set $idx (i32.add (local.get $idx) (i32.const 1)))
+ *         (local.set $start (i32.add (local.get $end) (local.get $hasNl)))
+ *         (br $outer)))
+ *     (i32.store (i32.add (local.get $ids) (i32.mul (local.get $idx) (i32.const 4))) (local.get $sentinel))
+ *     (local.get $idx))
+ * 
+ *   ;; Split + intern both texts, then trim the common prefix/suffix of ids.
+ *   ;; out (i32 x5): n, m, prefix, suffix, idCount.
+ *   (func (export "splitIntern") (param $inOld i32) (param $lenOld i32) (param $inNew i32) (param $lenNew i32)
+ *       (param $aIds i32) (param $offA i32) (param $lenA i32) (param $bIds i32) (param $offB i32) (param $lenB i32)
+ *       (param $htId i32) (param $htPtr i32) (param $htLen i32) (param $tableSize i32) (param $out i32)
+ *     (local $mask i32) (local $n i32) (local $m i32) (local $p i32) (local $s i32)
+ *     (local.set $mask (i32.sub (local.get $tableSize) (i32.const 1)))
+ *     (global.set $nextId (i32.const 0))
+ *     (memory.fill (local.get $htId) (i32.const 255) (i32.mul (local.get $tableSize) (i32.const 4)))
+ *     (local.set $n (call $splitText (local.get $inOld) (local.get $lenOld) (local.get $aIds) (local.get $offA) (local.get $lenA) (local.get $htId) (local.get $htPtr) (local.get $htLen) (local.get $mask) (i32.const -1)))
+ *     (local.set $m (call $splitText (local.get $inNew) (local.get $lenNew) (local.get $bIds) (local.get $offB) (local.get $lenB) (local.get $htId) (local.get $htPtr) (local.get $htLen) (local.get $mask) (i32.const -2)))
+ *     (block $pdone
+ *       (loop $plp
+ *         (br_if $pdone (i32.ge_u (local.get $p) (local.get $n)))
+ *         (br_if $pdone (i32.ge_u (local.get $p) (local.get $m)))
+ *         (br_if $pdone (i32.ne (i32.load (i32.add (local.get $aIds) (i32.mul (local.get $p) (i32.const 4)))) (i32.load (i32.add (local.get $bIds) (i32.mul (local.get $p) (i32.const 4))))))
+ *         (local.set $p (i32.add (local.get $p) (i32.const 1)))
+ *         (br $plp)))
+ *     (block $sdone
+ *       (loop $slp
+ *         (br_if $sdone (i32.ge_u (local.get $s) (i32.sub (local.get $n) (local.get $p))))
+ *         (br_if $sdone (i32.ge_u (local.get $s) (i32.sub (local.get $m) (local.get $p))))
+ *         (br_if $sdone (i32.ne (i32.load (i32.add (local.get $aIds) (i32.mul (i32.sub (i32.sub (local.get $n) (i32.const 1)) (local.get $s)) (i32.const 4)))) (i32.load (i32.add (local.get $bIds) (i32.mul (i32.sub (i32.sub (local.get $m) (i32.const 1)) (local.get $s)) (i32.const 4))))))
+ *         (local.set $s (i32.add (local.get $s) (i32.const 1)))
+ *         (br $slp)))
+ *     (i32.store (local.get $out) (local.get $n))
+ *     (i32.store (i32.add (local.get $out) (i32.const 4)) (local.get $m))
+ *     (i32.store (i32.add (local.get $out) (i32.const 8)) (local.get $p))
+ *     (i32.store (i32.add (local.get $out) (i32.const 12)) (local.get $s))
+ *     (i32.store (i32.add (local.get $out) (i32.const 16)) (i32.mul (global.get $nextId) (i32.const 2))))
+ * 
+ *   ;; Distance-only Myers on a[a0..a1) vs b[b0..b1), scratch V. Exact.
+ *   (func $distScratch (param $a i32) (param $b i32) (param $a0 i32) (param $a1 i32) (param $b0 i32) (param $b1 i32) (param $V i32) (result i32)
+ *     (local $N i32) (local $M i32) (local $maxD i32) (local $off i32) (local $d i32)
+ *     (local $j i32) (local $k i32) (local $vDown i32) (local $vRight i32) (local $delX i32) (local $x i32) (local $y i32)
+ *     (local $delOk i32) (local $insOk i32) (local $i i32)
+ *     (local.set $N (i32.sub (local.get $a1) (local.get $a0)))
+ *     (local.set $M (i32.sub (local.get $b1) (local.get $b0)))
+ *     (local.set $maxD (i32.add (local.get $N) (local.get $M)))
+ *     (local.set $off (local.get $maxD))
+ *     (block $fdone
+ *       (loop $flp
+ *         (br_if $fdone (i32.gt_s (local.get $i) (i32.mul (i32.const 2) (local.get $maxD))))
+ *         (i32.store (i32.add (local.get $V) (i32.mul (local.get $i) (i32.const 4))) (i32.const -2))
+ *         (local.set $i (i32.add (local.get $i) (i32.const 1)))
+ *         (br $flp)))
+ *     (i32.store (i32.add (local.get $V) (i32.mul (i32.add (local.get $off) (i32.const 1)) (i32.const 4))) (i32.const 0))
+ *     (block $done
+ *       (loop $levels
+ *         (br_if $done (i32.gt_s (local.get $d) (local.get $maxD)))
+ *         (local.set $j (i32.sub (local.get $off) (local.get $d)))
+ *         (local.set $vDown (i32.load (i32.add (local.get $V) (i32.mul (i32.sub (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *         (local.set $k (i32.sub (i32.const 0) (local.get $d)))
+ *         (block $rowDone
+ *           (loop $cols
+ *             (br_if $rowDone (i32.gt_s (local.get $k) (local.get $d)))
+ *             (local.set $vRight (i32.load (i32.add (local.get $V) (i32.mul (i32.add (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *             (local.set $delX (i32.add (local.get $vDown) (i32.const 1)))
+ *             (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight))))
+ *             (local.set $y (i32.sub (local.get $x) (local.get $k)))
+ *             (if (i32.or (i32.gt_u (local.get $x) (local.get $N)) (i32.gt_s (local.get $y) (local.get $M)))
+ *               (then
+ *                 (local.set $delOk (i32.and (i32.ge_s (local.get $vDown) (i32.const 0)) (i32.lt_s (local.get $vDown) (local.get $N))))
+ *                 (local.set $insOk (i32.and (i32.ge_s (local.get $vRight) (i32.const 0)) (i32.lt_s (i32.sub (local.get $vRight) (i32.add (local.get $k) (i32.const 1))) (local.get $M))))
+ *                 (if (i32.and (local.get $delOk) (local.get $insOk))
+ *                   (then (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight)))))
+ *                   (else
+ *                     (if (local.get $delOk)
+ *                       (then (local.set $x (i32.add (local.get $vDown) (i32.const 1))))
+ *                       (else
+ *                         (if (local.get $insOk)
+ *                           (then (local.set $x (local.get $vRight)))
+ *                           (else
+ *                             (i32.store (i32.add (local.get $V) (i32.mul (local.get $j) (i32.const 4))) (i32.const -2))
+ *                             (local.set $vDown (local.get $vRight))
+ *                             (local.set $k (i32.add (local.get $k) (i32.const 2)))
+ *                             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *                             (br $cols)
+ *                           ))))))
+ *                 (local.set $y (i32.sub (local.get $x) (local.get $k)))))
+ *             (block $snDone
+ *               (loop $sn
+ *                 (br_if $snDone (i32.ge_s (local.get $x) (local.get $N)))
+ *                 (br_if $snDone (i32.ge_s (local.get $y) (local.get $M)))
+ *                 (br_if $snDone (i32.ne (i32.load (i32.add (local.get $a) (i32.mul (i32.add (local.get $a0) (local.get $x)) (i32.const 4)))) (i32.load (i32.add (local.get $b) (i32.mul (i32.add (local.get $b0) (local.get $y)) (i32.const 4))))))
+ *                 (local.set $x (i32.add (local.get $x) (i32.const 1)))
+ *                 (local.set $y (i32.add (local.get $y) (i32.const 1)))
+ *                 (br $sn)))
+ *             (i32.store (i32.add (local.get $V) (i32.mul (local.get $j) (i32.const 4))) (local.get $x))
+ *             (local.set $vDown (local.get $vRight))
+ *             (if (i32.and (i32.eq (local.get $x) (local.get $N)) (i32.eq (local.get $y) (local.get $M)))
+ *               (then (return (local.get $d))))
+ *             (local.set $k (i32.add (local.get $k) (i32.const 2)))
+ *             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *             (br $cols)))
+ *         (local.set $d (i32.add (local.get $d) (i32.const 1)))
+ *         (br $levels)))
+ *     (local.get $maxD))
+ * 
+ *   ;; Exact distance of one anchor-free segment, cheap paths first.
+ *   (func $segDist (param $a i32) (param $b i32) (param $a0 i32) (param $a1 i32) (param $b0 i32) (param $b1 i32) (param $V i32) (param $rowA i32) (param $rowB i32) (result i32)
+ *     (local $sn i32) (local $sm i32) (local $i i32) (local $j i32) (local $av i32)
+ *     (local $rPrev i32) (local $rCur i32) (local $tmp i32) (local $lcs i32)
+ *     (block $t1done
+ *       (loop $t1
+ *         (br_if $t1done (i32.ge_s (local.get $a0) (local.get $a1)))
+ *         (br_if $t1done (i32.ge_s (local.get $b0) (local.get $b1)))
+ *         (br_if $t1done (i32.ne (i32.load (i32.add (local.get $a) (i32.mul (local.get $a0) (i32.const 4)))) (i32.load (i32.add (local.get $b) (i32.mul (local.get $b0) (i32.const 4))))))
+ *         (local.set $a0 (i32.add (local.get $a0) (i32.const 1)))
+ *         (local.set $b0 (i32.add (local.get $b0) (i32.const 1)))
+ *         (br $t1)))
+ *     (block $t2done
+ *       (loop $t2
+ *         (br_if $t2done (i32.le_s (local.get $a1) (local.get $a0)))
+ *         (br_if $t2done (i32.le_s (local.get $b1) (local.get $b0)))
+ *         (br_if $t2done (i32.ne (i32.load (i32.add (local.get $a) (i32.mul (i32.sub (local.get $a1) (i32.const 1)) (i32.const 4)))) (i32.load (i32.add (local.get $b) (i32.mul (i32.sub (local.get $b1) (i32.const 1)) (i32.const 4))))))
+ *         (local.set $a1 (i32.sub (local.get $a1) (i32.const 1)))
+ *         (local.set $b1 (i32.sub (local.get $b1) (i32.const 1)))
+ *         (br $t2)))
+ *     (local.set $sn (i32.sub (local.get $a1) (local.get $a0)))
+ *     (local.set $sm (i32.sub (local.get $b1) (local.get $b0)))
+ *     (if (i32.eqz (local.get $sn)) (then (return (local.get $sm))))
+ *     (if (i32.eqz (local.get $sm)) (then (return (local.get $sn))))
+ *     (if (i32.and (i32.le_s (local.get $sn) (i32.const 48)) (i32.le_s (local.get $sm) (i32.const 48)))
+ *       (then
+ *         (local.set $rPrev (local.get $rowA))
+ *         (local.set $rCur (local.get $rowB))
+ *         (local.set $i (i32.const 0))
+ *         (block $zdone
+ *           (loop $zlp
+ *             (br_if $zdone (i32.gt_s (local.get $i) (local.get $sm)))
+ *             (i32.store (i32.add (local.get $rPrev) (i32.mul (local.get $i) (i32.const 4))) (i32.const 0))
+ *             (local.set $i (i32.add (local.get $i) (i32.const 1)))
+ *             (br $zlp)))
+ *         (local.set $i (i32.const 1))
+ *         (block $idone
+ *           (loop $ilp
+ *             (br_if $idone (i32.gt_s (local.get $i) (local.get $sn)))
+ *             (i32.store (local.get $rCur) (i32.const 0))
+ *             (local.set $av (i32.load (i32.add (local.get $a) (i32.mul (i32.add (local.get $a0) (i32.sub (local.get $i) (i32.const 1))) (i32.const 4)))))
+ *             (local.set $j (i32.const 1))
+ *             (block $jdone
+ *               (loop $jlp
+ *                 (br_if $jdone (i32.gt_s (local.get $j) (local.get $sm)))
+ *                 (if (i32.eq (local.get $av) (i32.load (i32.add (local.get $b) (i32.mul (i32.add (local.get $b0) (i32.sub (local.get $j) (i32.const 1))) (i32.const 4)))))
+ *                   (then (i32.store (i32.add (local.get $rCur) (i32.mul (local.get $j) (i32.const 4))) (i32.add (i32.load (i32.add (local.get $rPrev) (i32.mul (i32.sub (local.get $j) (i32.const 1)) (i32.const 4)))) (i32.const 1))))
+ *                   (else (i32.store (i32.add (local.get $rCur) (i32.mul (local.get $j) (i32.const 4)))
+ *                           (select (i32.load (i32.add (local.get $rPrev) (i32.mul (local.get $j) (i32.const 4)))) (i32.load (i32.add (local.get $rCur) (i32.mul (i32.sub (local.get $j) (i32.const 1)) (i32.const 4))))
+ *                                   (i32.ge_s (i32.load (i32.add (local.get $rPrev) (i32.mul (local.get $j) (i32.const 4)))) (i32.load (i32.add (local.get $rCur) (i32.mul (i32.sub (local.get $j) (i32.const 1)) (i32.const 4)))))))))
+ *                 (local.set $j (i32.add (local.get $j) (i32.const 1)))
+ *                 (br $jlp)))
+ *             (local.set $tmp (local.get $rPrev))
+ *             (local.set $rPrev (local.get $rCur))
+ *             (local.set $rCur (local.get $tmp))
+ *             (local.set $i (i32.add (local.get $i) (i32.const 1)))
+ *             (br $ilp)))
+ *         (local.set $lcs (i32.load (i32.add (local.get $rPrev) (i32.mul (local.get $sm) (i32.const 4)))))
+ *         (return (i32.sub (i32.add (local.get $sn) (local.get $sm)) (i32.mul (i32.const 2) (local.get $lcs))))))
+ *     (if (i32.le_s (i32.add (local.get $sn) (local.get $sm)) (i32.const 500))
+ *       (then (return (call $distScratch (local.get $a) (local.get $b) (local.get $a0) (local.get $a1) (local.get $b0) (local.get $b1) (local.get $V)))))
+ *     (i32.add (local.get $sn) (local.get $sm)))
+ * 
+ *   ;; The anchor upper bound on the edit distance of a[0..N) vs b[0..M):
+ *   ;; a genuine script length, hence >= the true distance; -1 if none.
+ *   (func (export "dub") (param $a i32) (param $b i32) (param $N i32) (param $M i32) (param $idCount i32)
+ *       (param $cntA i32) (param $cntB i32) (param $posB i32) (param $candI i32) (param $candJ i32)
+ *       (param $tails i32) (param $tailsIdx i32) (param $prev i32) (param $ancI i32) (param $ancJ i32)
+ *       (param $scratchV i32) (param $rowA i32) (param $rowB i32) (result i32)
+ *     (local $i i32) (local $j i32) (local $id i32) (local $P i32) (local $L i32) (local $t i32)
+ *     (local $lo i32) (local $hi i32) (local $mid i32) (local $s i32) (local $Dub i32) (local $pi i32) (local $pj i32) (local $ai i32) (local $aj i32)
+ *     (memory.fill (local.get $cntA) (i32.const 0) (i32.mul (local.get $idCount) (i32.const 4)))
+ *     (memory.fill (local.get $cntB) (i32.const 0) (i32.mul (local.get $idCount) (i32.const 4)))
+ *     (memory.fill (local.get $posB) (i32.const 0) (i32.mul (local.get $idCount) (i32.const 4)))
+ *     (block $d1 (loop $l1
+ *       (br_if $d1 (i32.ge_s (local.get $i) (local.get $N)))
+ *       (local.set $id (i32.load (i32.add (local.get $a) (i32.mul (local.get $i) (i32.const 4)))))
+ *       (i32.store (i32.add (local.get $cntA) (i32.mul (local.get $id) (i32.const 4))) (i32.add (i32.load (i32.add (local.get $cntA) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1)))
+ *       (local.set $i (i32.add (local.get $i) (i32.const 1)))
+ *       (br $l1)))
+ *     (local.set $j (i32.const 0))
+ *     (block $d2 (loop $l2
+ *       (br_if $d2 (i32.ge_s (local.get $j) (local.get $M)))
+ *       (local.set $id (i32.load (i32.add (local.get $b) (i32.mul (local.get $j) (i32.const 4)))))
+ *       (i32.store (i32.add (local.get $cntB) (i32.mul (local.get $id) (i32.const 4))) (i32.add (i32.load (i32.add (local.get $cntB) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1)))
+ *       (local.set $j (i32.add (local.get $j) (i32.const 1)))
+ *       (br $l2)))
+ *     (local.set $j (i32.const 0))
+ *     (block $d3 (loop $l3
+ *       (br_if $d3 (i32.ge_s (local.get $j) (local.get $M)))
+ *       (local.set $id (i32.load (i32.add (local.get $b) (i32.mul (local.get $j) (i32.const 4)))))
+ *       (if (i32.eq (i32.load (i32.add (local.get $cntB) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1))
+ *         (then (i32.store (i32.add (local.get $posB) (i32.mul (local.get $id) (i32.const 4))) (i32.add (local.get $j) (i32.const 1)))))
+ *       (local.set $j (i32.add (local.get $j) (i32.const 1)))
+ *       (br $l3)))
+ *     (local.set $i (i32.const 0))
+ *     (block $d4 (loop $l4
+ *       (br_if $d4 (i32.ge_s (local.get $i) (local.get $N)))
+ *       (local.set $id (i32.load (i32.add (local.get $a) (i32.mul (local.get $i) (i32.const 4)))))
+ *       (if (i32.and (i32.eq (i32.load (i32.add (local.get $cntA) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1))
+ *                    (i32.eq (i32.load (i32.add (local.get $cntB) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1)))
+ *         (then
+ *           (i32.store (i32.add (local.get $candI) (i32.mul (local.get $P) (i32.const 4))) (local.get $i))
+ *           (i32.store (i32.add (local.get $candJ) (i32.mul (local.get $P) (i32.const 4))) (i32.sub (i32.load (i32.add (local.get $posB) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1)))
+ *           (local.set $P (i32.add (local.get $P) (i32.const 1)))))
+ *       (local.set $i (i32.add (local.get $i) (i32.const 1)))
+ *       (br $l4)))
+ *     (if (i32.lt_s (local.get $P) (i32.const 8)) (then (return (i32.const -1))))
+ *     ;; LIS over candJ (patience), with prev links
+ *     (local.set $t (i32.const 0))
+ *     (block $d5 (loop $l5
+ *       (br_if $d5 (i32.ge_s (local.get $t) (local.get $P)))
+ *       (local.set $j (i32.load (i32.add (local.get $candJ) (i32.mul (local.get $t) (i32.const 4)))))
+ *       (local.set $lo (i32.const 0))
+ *       (local.set $hi (local.get $L))
+ *       (block $bd (loop $bl
+ *         (br_if $bd (i32.ge_s (local.get $lo) (local.get $hi)))
+ *         (local.set $mid (i32.shr_u (i32.add (local.get $lo) (local.get $hi)) (i32.const 1)))
+ *         (if (i32.lt_s (i32.load (i32.add (local.get $tails) (i32.mul (local.get $mid) (i32.const 4)))) (local.get $j))
+ *           (then (local.set $lo (i32.add (local.get $mid) (i32.const 1))))
+ *           (else (local.set $hi (local.get $mid))))
+ *         (br $bl)))
+ *       (if (i32.gt_s (local.get $lo) (i32.const 0))
+ *         (then (i32.store (i32.add (local.get $prev) (i32.mul (local.get $t) (i32.const 4))) (i32.load (i32.add (local.get $tailsIdx) (i32.mul (i32.sub (local.get $lo) (i32.const 1)) (i32.const 4))))))
+ *         (else (i32.store (i32.add (local.get $prev) (i32.mul (local.get $t) (i32.const 4))) (i32.const -1))))
+ *       (i32.store (i32.add (local.get $tails) (i32.mul (local.get $lo) (i32.const 4))) (local.get $j))
+ *       (i32.store (i32.add (local.get $tailsIdx) (i32.mul (local.get $lo) (i32.const 4))) (local.get $t))
+ *       (if (i32.eq (local.get $lo) (local.get $L)) (then (local.set $L (i32.add (local.get $L) (i32.const 1)))))
+ *       (local.set $t (i32.add (local.get $t) (i32.const 1)))
+ *       (br $l5)))
+ *     (local.set $t (i32.const -1))
+ *     (if (i32.gt_s (local.get $L) (i32.const 0))
+ *       (then (local.set $t (i32.load (i32.add (local.get $tailsIdx) (i32.mul (i32.sub (local.get $L) (i32.const 1)) (i32.const 4)))))))
+ *     (local.set $s (i32.sub (local.get $L) (i32.const 1)))
+ *     (block $d6 (loop $l6
+ *       (br_if $d6 (i32.lt_s (local.get $s) (i32.const 0)))
+ *       (i32.store (i32.add (local.get $ancI) (i32.mul (local.get $s) (i32.const 4))) (i32.load (i32.add (local.get $candI) (i32.mul (local.get $t) (i32.const 4)))))
+ *       (i32.store (i32.add (local.get $ancJ) (i32.mul (local.get $s) (i32.const 4))) (i32.load (i32.add (local.get $candJ) (i32.mul (local.get $t) (i32.const 4)))))
+ *       (local.set $t (i32.load (i32.add (local.get $prev) (i32.mul (local.get $t) (i32.const 4)))))
+ *       (local.set $s (i32.sub (local.get $s) (i32.const 1)))
+ *       (br $l6)))
+ *     (local.set $pi (i32.const -1))
+ *     (local.set $pj (i32.const -1))
+ *     (local.set $s (i32.const 0))
+ *     (block $d7 (loop $l7
+ *       (br_if $d7 (i32.gt_s (local.get $s) (local.get $L)))
+ *       (if (i32.lt_s (local.get $s) (local.get $L))
+ *         (then
+ *           (local.set $ai (i32.load (i32.add (local.get $ancI) (i32.mul (local.get $s) (i32.const 4)))))
+ *           (local.set $aj (i32.load (i32.add (local.get $ancJ) (i32.mul (local.get $s) (i32.const 4))))))
+ *         (else
+ *           (local.set $ai (local.get $N))
+ *           (local.set $aj (local.get $M))))
+ *       (local.set $Dub (i32.add (local.get $Dub) (call $segDist (local.get $a) (local.get $b) (i32.add (local.get $pi) (i32.const 1)) (local.get $ai) (i32.add (local.get $pj) (i32.const 1)) (local.get $aj) (local.get $scratchV) (local.get $rowA) (local.get $rowB))))
+ *       (if (i32.gt_s (local.get $Dub) (i32.add (local.get $N) (local.get $M))) (then (return (i32.const -1))))
+ *       (local.set $pi (local.get $ai))
+ *       (local.set $pj (local.get $aj))
+ *       (local.set $s (i32.add (local.get $s) (i32.const 1)))
+ *       (br $l7)))
+ *     (local.get $Dub))
+ * 
+ * 
+ *   ;; Decimal number writing: digits are built backwards into a 16-byte
+ *   ;; scratch at $numBuf, then copied to $out; returns the new $out.
+ *   (func $writenum (param $out i32) (param $numBuf i32) (param $v i32) (result i32)
+ *     (local $pos i32)
+ *     (local.set $pos (i32.add (local.get $numBuf) (i32.const 16)))
+ *     (block $done
+ *       (loop $lp
+ *         (local.set $pos (i32.sub (local.get $pos) (i32.const 1)))
+ *         (i32.store8 (local.get $pos) (i32.add (i32.const 48) (i32.rem_u (local.get $v) (i32.const 10))))
+ *         (local.set $v (i32.div_u (local.get $v) (i32.const 10)))
+ *         (br_if $done (i32.eqz (local.get $v)))
+ *         (br $lp)))
+ *     (memory.copy (local.get $out) (local.get $pos) (i32.sub (i32.add (local.get $numBuf) (i32.const 16)) (local.get $pos)))
+ *     (i32.add (local.get $out) (i32.sub (i32.add (local.get $numBuf) (i32.const 16)) (local.get $pos))))
+ * 
+ *   ;; One patch body line: prefix char, the line bytes, a newline, and
+ *   ;; the no-trailing-newline marker when the line is bare.
+ *   ;; Returns the new output pointer.
+ *   (func $emitLineW (param $out i32) (param $ch i32) (param $ptr i32) (param $len i32) (param $hasNl i32) (result i32)
+ *     (i32.store8 (local.get $out) (local.get $ch))
+ *     (memory.copy (i32.add (local.get $out) (i32.const 1)) (local.get $ptr) (local.get $len))
+ *     (local.set $out (i32.add (local.get $out) (i32.add (local.get $len) (i32.const 1))))
+ *     (i32.store8 (local.get $out) (i32.const 10))
+ *     (local.set $out (i32.add (local.get $out) (i32.const 1)))
+ *     (if (i32.eqz (local.get $hasNl))
+ *       (then
+ *         (memory.copy (local.get $out) (i32.const 50) (i32.const 2))
+ *         (local.set $out (i32.add (local.get $out) (i32.const 2)))))
+ *     (local.get $out))
+ * 
+ *   ;; Assemble the whole patch text into memory at $outBase and return
+ *   ;; its byte length. $ops holds the full op list (0 equal, 1 delete,
+ *   ;; 2 insert); line ranges come from the split arrays; $oldBare /
+ *   ;; $newBare say whether the last line of each text lacks a newline.
+ *   ;; Constants: 0:"makefun-diff/1 old=" (19), 19:" new=" (5),
+ *   ;; 24:" hunks=" (7), 31:" deleted=" (9), 40:" inserted=" (10),
+ *   ;; 50:"%\n" (2), 52:"@ " (2).
+ *   ;; $runs is scratch for 5 i32 per run: start, oldStart, del, newStart, ins.
+ *   (func (export "emit") (param $ops i32) (param $totalOps i32) (param $n i32) (param $m i32)
+ *       (param $offA i32) (param $lenA i32) (param $offB i32) (param $lenB i32)
+ *       (param $oldBare i32) (param $newBare i32) (param $runs i32) (param $numBuf i32) (param $outBase i32) (result i32)
+ *     (local $t i32) (local $oi i32) (local $nj i32) (local $deleted i32) (local $inserted i32) (local $nruns i32)
+ *     (local $start i32) (local $oldStart i32) (local $newStart i32) (local $del i32) (local $ins i32)
+ *     (local $rp i32) (local $nhunks i32) (local $prevEnd i32) (local $out i32)
+ *     (local $r i32) (local $rEnd i32) (local $ri i32) (local $q i32)
+ *     (local $fOldStart i32) (local $fDel i32) (local $fNewStart i32)
+ *     (local $lOldStart i32) (local $lDel i32) (local $lNewStart i32) (local $lIns i32)
+ *     (local $before i32) (local $after i32) (local $hOldStart i32) (local $hOldEnd i32) (local $hNewStart i32) (local $hNewEnd i32)
+ *     (local $ci i32) (local $cj i32) (local $gap i32) (local $runOff i32) (local $nextOff i32)
+ *     ;; pass 1: runs
+ *     (block $p1done
+ *       (loop $p1
+ *         (br_if $p1done (i32.ge_u (local.get $t) (local.get $totalOps)))
+ *         (if (i32.eqz (i32.load8_u (i32.add (local.get $ops) (local.get $t))))
+ *           (then
+ *             (local.set $oi (i32.add (local.get $oi) (i32.const 1)))
+ *             (local.set $nj (i32.add (local.get $nj) (i32.const 1)))
+ *             (local.set $t (i32.add (local.get $t) (i32.const 1))))
+ *           (else
+ *             (local.set $start (local.get $t))
+ *             (local.set $oldStart (local.get $oi))
+ *             (local.set $newStart (local.get $nj))
+ *             (local.set $del (i32.const 0))
+ *             (local.set $ins (i32.const 0))
+ *             (block $rdone
+ *               (loop $rlp
+ *                 (br_if $rdone (i32.ge_u (local.get $t) (local.get $totalOps)))
+ *                 (br_if $rdone (i32.eqz (i32.load8_u (i32.add (local.get $ops) (local.get $t)))))
+ *                 (if (i32.eq (i32.load8_u (i32.add (local.get $ops) (local.get $t))) (i32.const 1))
+ *                   (then
+ *                     (local.set $del (i32.add (local.get $del) (i32.const 1)))
+ *                     (local.set $oi (i32.add (local.get $oi) (i32.const 1))))
+ *                   (else
+ *                     (local.set $ins (i32.add (local.get $ins) (i32.const 1)))
+ *                     (local.set $nj (i32.add (local.get $nj) (i32.const 1)))))
+ *                 (local.set $t (i32.add (local.get $t) (i32.const 1)))
+ *                 (br $rlp)))
+ *             (local.set $deleted (i32.add (local.get $deleted) (local.get $del)))
+ *             (local.set $inserted (i32.add (local.get $inserted) (local.get $ins)))
+ *             (local.set $rp (i32.add (local.get $runs) (i32.mul (local.get $nruns) (i32.const 20))))
+ *             (i32.store (local.get $rp) (local.get $start))
+ *             (i32.store (i32.add (local.get $rp) (i32.const 4)) (local.get $oldStart))
+ *             (i32.store (i32.add (local.get $rp) (i32.const 8)) (local.get $del))
+ *             (i32.store (i32.add (local.get $rp) (i32.const 12)) (local.get $newStart))
+ *             (i32.store (i32.add (local.get $rp) (i32.const 16)) (local.get $ins))
+ *             (local.set $nruns (i32.add (local.get $nruns) (i32.const 1)))))
+ *         (br $p1)))
+ *     ;; count hunks (gap of kept old lines between runs <= 6 merges)
+ *     (local.set $prevEnd (i32.const -100))
+ *     (local.set $r (i32.const 0))
+ *     (block $hcdone
+ *       (loop $hc
+ *         (br_if $hcdone (i32.ge_u (local.get $r) (local.get $nruns)))
+ *         (local.set $rp (i32.add (local.get $runs) (i32.mul (local.get $r) (i32.const 20))))
+ *         (local.set $oldStart (i32.load (i32.add (local.get $rp) (i32.const 4))))
+ *         (if (i32.gt_s (i32.sub (local.get $oldStart) (local.get $prevEnd)) (i32.const 6))
+ *           (then (local.set $nhunks (i32.add (local.get $nhunks) (i32.const 1)))))
+ *         (local.set $prevEnd (i32.add (local.get $oldStart) (i32.load (i32.add (local.get $rp) (i32.const 8)))))
+ *         (local.set $r (i32.add (local.get $r) (i32.const 1)))
+ *         (br $hc)))
+ *     ;; header
+ *     (local.set $out (local.get $outBase))
+ *     (memory.copy (local.get $out) (i32.const 0) (i32.const 19))
+ *     (local.set $out (call $writenum (i32.add (local.get $out) (i32.const 19)) (local.get $numBuf) (local.get $n)))
+ *     (memory.copy (local.get $out) (i32.const 19) (i32.const 5))
+ *     (local.set $out (call $writenum (i32.add (local.get $out) (i32.const 5)) (local.get $numBuf) (local.get $m)))
+ *     (memory.copy (local.get $out) (i32.const 24) (i32.const 7))
+ *     (local.set $out (call $writenum (i32.add (local.get $out) (i32.const 7)) (local.get $numBuf) (local.get $nhunks)))
+ *     (memory.copy (local.get $out) (i32.const 31) (i32.const 9))
+ *     (local.set $out (call $writenum (i32.add (local.get $out) (i32.const 9)) (local.get $numBuf) (local.get $deleted)))
+ *     (memory.copy (local.get $out) (i32.const 40) (i32.const 10))
+ *     (local.set $out (call $writenum (i32.add (local.get $out) (i32.const 10)) (local.get $numBuf) (local.get $inserted)))
+ *     (i32.store8 (local.get $out) (i32.const 10))
+ *     (local.set $out (i32.add (local.get $out) (i32.const 1)))
+ *     ;; pass 2: hunks
+ *     (local.set $r (i32.const 0))
+ *     (block $hkdone
+ *       (loop $hk
+ *         (br_if $hkdone (i32.ge_u (local.get $r) (local.get $nruns)))
+ *         ;; find hunk end
+ *         (local.set $rEnd (local.get $r))
+ *         (block $gedone
+ *           (loop $ge
+ *             (br_if $gedone (i32.ge_u (i32.add (local.get $rEnd) (i32.const 1)) (local.get $nruns)))
+ *             (local.set $rp (i32.add (local.get $runs) (i32.mul (local.get $rEnd) (i32.const 20))))
+ *             (local.set $nextOff (i32.add (local.get $runs) (i32.mul (i32.add (local.get $rEnd) (i32.const 1)) (i32.const 20))))
+ *             (br_if $gedone (i32.gt_s (i32.sub (i32.load (i32.add (local.get $nextOff) (i32.const 4))) (i32.add (i32.load (i32.add (local.get $rp) (i32.const 4))) (i32.load (i32.add (local.get $rp) (i32.const 8))))) (i32.const 6)))
+ *             (local.set $rEnd (i32.add (local.get $rEnd) (i32.const 1)))
+ *             (br $ge)))
+ *         (local.set $rp (i32.add (local.get $runs) (i32.mul (local.get $r) (i32.const 20))))
+ *         (local.set $fOldStart (i32.load (i32.add (local.get $rp) (i32.const 4))))
+ *         (local.set $fDel (i32.load (i32.add (local.get $rp) (i32.const 8))))
+ *         (local.set $fNewStart (i32.load (i32.add (local.get $rp) (i32.const 12))))
+ *         (local.set $rp (i32.add (local.get $runs) (i32.mul (local.get $rEnd) (i32.const 20))))
+ *         (local.set $lOldStart (i32.load (i32.add (local.get $rp) (i32.const 4))))
+ *         (local.set $lDel (i32.load (i32.add (local.get $rp) (i32.const 8))))
+ *         (local.set $lNewStart (i32.load (i32.add (local.get $rp) (i32.const 12))))
+ *         (local.set $lIns (i32.load (i32.add (local.get $rp) (i32.const 16))))
+ *         (local.set $before (select (local.get $fOldStart) (i32.const 3) (i32.lt_u (local.get $fOldStart) (i32.const 3))))
+ *         (local.set $after (i32.sub (local.get $n) (i32.add (local.get $lOldStart) (local.get $lDel))))
+ *         (if (i32.gt_u (local.get $after) (i32.const 3)) (then (local.set $after (i32.const 3))))
+ *         (local.set $hOldStart (i32.sub (local.get $fOldStart) (local.get $before)))
+ *         (local.set $hOldEnd (i32.add (i32.add (local.get $lOldStart) (local.get $lDel)) (local.get $after)))
+ *         (local.set $hNewStart (i32.sub (local.get $fNewStart) (local.get $before)))
+ *         (local.set $hNewEnd (i32.add (i32.add (local.get $lNewStart) (local.get $lIns)) (local.get $after)))
+ *         ;; hunk header: "@ <hOldStart+1> <hOldEnd-hOldStart> <hNewStart+1> <hNewEnd-hNewStart>\n"
+ *         (memory.copy (local.get $out) (i32.const 52) (i32.const 2))
+ *         (local.set $out (call $writenum (i32.add (local.get $out) (i32.const 2)) (local.get $numBuf) (i32.add (local.get $hOldStart) (i32.const 1))))
+ *         (i32.store8 (local.get $out) (i32.const 32))
+ *         (local.set $out (call $writenum (i32.add (local.get $out) (i32.const 1)) (local.get $numBuf) (i32.sub (local.get $hOldEnd) (local.get $hOldStart))))
+ *         (i32.store8 (local.get $out) (i32.const 32))
+ *         (local.set $out (call $writenum (i32.add (local.get $out) (i32.const 1)) (local.get $numBuf) (i32.add (local.get $hNewStart) (i32.const 1))))
+ *         (i32.store8 (local.get $out) (i32.const 32))
+ *         (local.set $out (call $writenum (i32.add (local.get $out) (i32.const 1)) (local.get $numBuf) (i32.sub (local.get $hNewEnd) (local.get $hNewStart))))
+ *         (i32.store8 (local.get $out) (i32.const 10))
+ *         (local.set $out (i32.add (local.get $out) (i32.const 1)))
+ *         (local.set $ci (local.get $hOldStart))
+ *         (local.set $cj (local.get $hNewStart))
+ *         ;; leading context
+ *         (local.set $q (i32.const 0))
+ *         (block $b4done
+ *           (loop $b4
+ *             (br_if $b4done (i32.ge_u (local.get $q) (local.get $before)))
+ *             (local.set $out (call $emitLineW (local.get $out) (i32.const 61) (i32.load (i32.add (local.get $offA) (i32.mul (local.get $ci) (i32.const 4)))) (i32.load (i32.add (local.get $lenA) (i32.mul (local.get $ci) (i32.const 4)))) (i32.or (i32.lt_u (local.get $ci) (i32.sub (local.get $n) (i32.const 1))) (i32.eqz (local.get $oldBare)))))
+ *             (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+ *             (local.set $cj (i32.add (local.get $cj) (i32.const 1)))
+ *             (local.set $q (i32.add (local.get $q) (i32.const 1)))
+ *             (br $b4)))
+ *         ;; runs of this hunk
+ *         (local.set $ri (local.get $r))
+ *         (block $ridone
+ *           (loop $rilp
+ *             (br_if $ridone (i32.gt_u (local.get $ri) (local.get $rEnd)))
+ *             (local.set $runOff (i32.add (local.get $runs) (i32.mul (local.get $ri) (i32.const 20))))
+ *             (local.set $del (i32.load (i32.add (local.get $runOff) (i32.const 8))))
+ *             (local.set $ins (i32.load (i32.add (local.get $runOff) (i32.const 16))))
+ *             (local.set $q (i32.const 0))
+ *             (block $ddone
+ *               (loop $dlp
+ *                 (br_if $ddone (i32.ge_u (local.get $q) (local.get $del)))
+ *                 (local.set $out (call $emitLineW (local.get $out) (i32.const 45) (i32.load (i32.add (local.get $offA) (i32.mul (local.get $ci) (i32.const 4)))) (i32.load (i32.add (local.get $lenA) (i32.mul (local.get $ci) (i32.const 4)))) (i32.or (i32.lt_u (local.get $ci) (i32.sub (local.get $n) (i32.const 1))) (i32.eqz (local.get $oldBare)))))
+ *                 (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+ *                 (local.set $q (i32.add (local.get $q) (i32.const 1)))
+ *                 (br $dlp)))
+ *             (local.set $q (i32.const 0))
+ *             (block $idone2
+ *               (loop $ilp2
+ *                 (br_if $idone2 (i32.ge_u (local.get $q) (local.get $ins)))
+ *                 (local.set $out (call $emitLineW (local.get $out) (i32.const 43) (i32.load (i32.add (local.get $offB) (i32.mul (local.get $cj) (i32.const 4)))) (i32.load (i32.add (local.get $lenB) (i32.mul (local.get $cj) (i32.const 4)))) (i32.or (i32.lt_u (local.get $cj) (i32.sub (local.get $m) (i32.const 1))) (i32.eqz (local.get $newBare)))))
+ *                 (local.set $cj (i32.add (local.get $cj) (i32.const 1)))
+ *                 (local.set $q (i32.add (local.get $q) (i32.const 1)))
+ *                 (br $ilp2)))
+ *             (if (i32.lt_u (local.get $ri) (local.get $rEnd))
+ *               (then
+ *                 (local.set $nextOff (i32.add (local.get $runs) (i32.mul (i32.add (local.get $ri) (i32.const 1)) (i32.const 20))))
+ *                 (local.set $gap (i32.sub (i32.load (i32.add (local.get $nextOff) (i32.const 4))) (i32.add (i32.load (i32.add (local.get $runOff) (i32.const 4))) (i32.load (i32.add (local.get $runOff) (i32.const 8))))))
+ *                 (local.set $q (i32.const 0))
+ *                 (block $gdone
+ *                   (loop $glp
+ *                     (br_if $gdone (i32.ge_u (local.get $q) (local.get $gap)))
+ *                     (local.set $out (call $emitLineW (local.get $out) (i32.const 61) (i32.load (i32.add (local.get $offA) (i32.mul (local.get $ci) (i32.const 4)))) (i32.load (i32.add (local.get $lenA) (i32.mul (local.get $ci) (i32.const 4)))) (i32.or (i32.lt_u (local.get $ci) (i32.sub (local.get $n) (i32.const 1))) (i32.eqz (local.get $oldBare)))))
+ *                     (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+ *                     (local.set $cj (i32.add (local.get $cj) (i32.const 1)))
+ *                     (local.set $q (i32.add (local.get $q) (i32.const 1)))
+ *                     (br $glp)))))
+ *             (local.set $ri (i32.add (local.get $ri) (i32.const 1)))
+ *             (br $rilp)))
+ *         ;; trailing context
+ *         (local.set $q (i32.const 0))
+ *         (block $afdone
+ *           (loop $aflp
+ *             (br_if $afdone (i32.ge_u (local.get $q) (local.get $after)))
+ *             (local.set $out (call $emitLineW (local.get $out) (i32.const 61) (i32.load (i32.add (local.get $offA) (i32.mul (local.get $ci) (i32.const 4)))) (i32.load (i32.add (local.get $lenA) (i32.mul (local.get $ci) (i32.const 4)))) (i32.or (i32.lt_u (local.get $ci) (i32.sub (local.get $n) (i32.const 1))) (i32.eqz (local.get $oldBare)))))
+ *             (local.set $ci (i32.add (local.get $ci) (i32.const 1)))
+ *             (local.set $cj (i32.add (local.get $cj) (i32.const 1)))
+ *             (local.set $q (i32.add (local.get $q) (i32.const 1)))
+ *             (br $aflp)))
+ *         (local.set $r (i32.add (local.get $rEnd) (i32.const 1)))
+ *         (br $hk)))
+ *     (i32.sub (local.get $out) (local.get $outBase)))
+ * 
+ * 
+ *   (func (export "forward")
+ *     (param $ap i32) (param $bp i32) (param $v i32) (param $tOff i32) (param $tLo i32) (param $tData i32)
+ *     (param $N i32) (param $M i32) (param $Dub i32)
+ *     (result i32)
+ *     (local $maxD i32) (local $off i32) (local $kt i32) (local $d i32)
+ *     (local $half i32) (local $kLo i32) (local $kHi i32)
+ *     (local $j i32) (local $jEnd i32)
+ *     (local $vDown i32) (local $vRight i32) (local $delX i32) (local $x i32) (local $y i32)
+ *     (local $k i32) (local $cursor i32) (local $delOk i32) (local $insOk i32) (local $count i32)
+ *     (local $need i32) (local $have i32)
+ * 
+ *     (local.set $maxD (i32.add (local.get $N) (local.get $M)))
+ *     (local.set $off (local.get $maxD))
+ *     (local.set $kt (i32.sub (local.get $N) (local.get $M)))
+ *     ;; V[off+1] = 0 (the rest of V was pre-filled with -2 by the caller)
+ *     (i32.store (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (i32.const 1)) (i32.const 4))) (i32.const 0))
+ *     (local.set $cursor (i32.const 0))
+ *     (local.set $d (i32.const 0))
+ *     (block $done
+ *       (loop $levels
+ *         (br_if $done (i32.gt_s (local.get $d) (local.get $maxD)))
+ *         ;; band for this level: half = Dub - d (floored at 0)
+ *         (local.set $half (i32.sub (local.get $Dub) (local.get $d)))
+ *         (if (i32.lt_s (local.get $half) (i32.const 0)) (then (local.set $half (i32.const 0))))
+ *         (local.set $kLo (i32.sub (local.get $kt) (local.get $half)))
+ *         (if (i32.lt_s (local.get $kLo) (i32.sub (i32.const 0) (local.get $d)))
+ *           (then (local.set $kLo (i32.sub (i32.const 0) (local.get $d)))))
+ *         (local.set $kHi (i32.add (local.get $kt) (local.get $half)))
+ *         (if (i32.gt_s (local.get $kHi) (local.get $d)) (then (local.set $kHi (local.get $d))))
+ *         (if (i32.and (i32.add (local.get $kLo) (local.get $d)) (i32.const 1))
+ *           (then (local.set $kLo (i32.add (local.get $kLo) (i32.const 1)))))
+ *         (if (i32.and (i32.add (local.get $kHi) (local.get $d)) (i32.const 1))
+ *           (then (local.set $kHi (i32.sub (local.get $kHi) (i32.const 1)))))
+ *         (if (i32.gt_s (local.get $kLo) (local.get $kHi))
+ *           (then
+ *             ;; defensive widen (unreachable for a valid bound): Dub = maxD
+ *             (local.set $Dub (local.get $maxD))
+ *             (local.set $half (i32.sub (local.get $Dub) (local.get $d)))
+ *             (local.set $kLo (i32.sub (local.get $kt) (local.get $half)))
+ *             (if (i32.lt_s (local.get $kLo) (i32.sub (i32.const 0) (local.get $d)))
+ *               (then (local.set $kLo (i32.sub (i32.const 0) (local.get $d)))))
+ *             (local.set $kHi (i32.add (local.get $kt) (local.get $half)))
+ *             (if (i32.gt_s (local.get $kHi) (local.get $d)) (then (local.set $kHi (local.get $d))))
+ *             (if (i32.and (i32.add (local.get $kLo) (local.get $d)) (i32.const 1))
+ *               (then (local.set $kLo (i32.add (local.get $kLo) (i32.const 1)))))
+ *             (if (i32.and (i32.add (local.get $kHi) (local.get $d)) (i32.const 1))
+ *               (then (local.set $kHi (i32.sub (local.get $kHi) (i32.const 1)))))
+ *           ))
+ *         ;; one level: j walks the V index of diagonals kLo..kHi step 2
+ *         (local.set $j (i32.add (local.get $off) (local.get $kLo)))
+ *         (local.set $jEnd (i32.add (local.get $off) (local.get $kHi)))
+ *         (local.set $vDown (i32.load (i32.add (local.get $v) (i32.mul (i32.sub (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *         (block $rowDone
+ *           (loop $cols
+ *             (br_if $rowDone (i32.gt_s (local.get $j) (local.get $jEnd)))
+ *             (local.set $vRight (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *             (local.set $delX (i32.add (local.get $vDown) (i32.const 1)))
+ *             (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight))))
+ *             (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *             (if (i32.or (i32.gt_u (local.get $x) (local.get $N)) (i32.gt_s (local.get $y) (local.get $M)))
+ *               (then
+ *                 ;; a move would pass a text's end: keep the valid move only
+ *                 (local.set $k (i32.sub (local.get $j) (local.get $off)))
+ *                 (local.set $delOk (i32.and (i32.ge_s (local.get $vDown) (i32.const 0)) (i32.lt_s (local.get $vDown) (local.get $N))))
+ *                 (local.set $insOk (i32.and (i32.ge_s (local.get $vRight) (i32.const 0))
+ *                   (i32.lt_s (i32.sub (local.get $vRight) (i32.add (local.get $k) (i32.const 1))) (local.get $M))))
+ *                 (if (i32.and (local.get $delOk) (local.get $insOk))
+ *                   (then (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight)))))
+ *                   (else
+ *                     (if (local.get $delOk)
+ *                       (then (local.set $x (i32.add (local.get $vDown) (i32.const 1))))
+ *                       (else
+ *                         (if (local.get $insOk)
+ *                           (then (local.set $x (local.get $vRight)))
+ *                           (else
+ *                             ;; unreachable diagonal: mark -2 and move on
+ *                             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (i32.const -2))
+ *                             (local.set $vDown (local.get $vRight))
+ *                             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *                             (br $cols)
+ *                           ))))))
+ *                 (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *               ))
+ *             ;; snake: follow equal lines
+ *             (block $snakeDone
+ *               (loop $snake
+ *                 (br_if $snakeDone (i32.ne
+ *                   (i32.load (i32.add (local.get $ap) (i32.mul (local.get $x) (i32.const 4))))
+ *                   (i32.load (i32.add (local.get $bp) (i32.mul (local.get $y) (i32.const 4))))))
+ *                 (local.set $x (i32.add (local.get $x) (i32.const 1)))
+ *                 (local.set $y (i32.add (local.get $y) (i32.const 1)))
+ *                 (br $snake)))
+ *             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (local.get $x))
+ *             (local.set $vDown (local.get $vRight))
+ *             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *             (br $cols)))
+ *         ;; termination: the goal diagonal reached the end of the old text
+ *         (if (i32.eq (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (local.get $kt)) (i32.const 4)))) (local.get $N))
+ *           (then
+ *             ;; tOff[D] = cursor: sentinel so backtrack can size level D-1
+ *             (i32.store (i32.add (local.get $tOff) (i32.mul (local.get $d) (i32.const 4))) (local.get $cursor))
+ *             (return (local.get $d))
+ *           ))
+ *         ;; keep this level's band slice for the backtrack (growing memory
+ *         ;; on demand: the trace region is last, so it can extend freely)
+ *         (local.set $count (i32.add (i32.sub (local.get $kHi) (local.get $kLo)) (i32.const 1)))
+ *         (local.set $need (i32.add (local.get $tData) (i32.mul (i32.add (local.get $cursor) (local.get $count)) (i32.const 4))))
+ *         (local.set $have (i32.mul (memory.size) (i32.const 65536)))
+ *         (if (i32.gt_u (local.get $need) (local.get $have))
+ *           (then
+ *             (if (i32.eq (memory.grow (i32.add (i32.div_u (i32.sub (local.get $need) (local.get $have)) (i32.const 65536)) (i32.const 65))) (i32.const -1))
+ *               (then (return (i32.const -2))))
+ *           ))
+ *         (i32.store (i32.add (local.get $tOff) (i32.mul (local.get $d) (i32.const 4))) (local.get $cursor))
+ *         (i32.store (i32.add (local.get $tLo) (i32.mul (local.get $d) (i32.const 4))) (local.get $kLo))
+ *         (memory.copy
+ *           (i32.add (local.get $tData) (i32.mul (local.get $cursor) (i32.const 4)))
+ *           (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (local.get $kLo)) (i32.const 4)))
+ *           (i32.mul (local.get $count) (i32.const 4)))
+ *         (local.set $cursor (i32.add (local.get $cursor) (local.get $count)))
+ *         (local.set $d (i32.add (local.get $d) (i32.const 1)))
+ *         (br $levels)))
+ *     (i32.const -1)
+ *   )
+ * 
+ *   (func (export "backtrack")
+ *     (param $ops i32) (param $tOff i32) (param $tLo i32) (param $tData i32)
+ *     (param $N i32) (param $M i32) (param $D i32)
+ *     (result i32)
+ *     (local $x i32) (local $y i32) (local $oi i32) (local $d i32)
+ *     (local $prevOff i32) (local $po i32) (local $plen i32) (local $k i32)
+ *     (local $iD i32) (local $iU i32) (local $vDown i32) (local $vRight i32)
+ *     (local $isDel i32) (local $delOk i32) (local $insOk i32) (local $px i32) (local $py i32)
+ *     (local $sn i32)
+ *     (local.set $x (local.get $N))
+ *     (local.set $y (local.get $M))
+ *     (local.set $oi (i32.add (local.get $N) (local.get $M)))
+ *     (local.set $d (local.get $D))
+ *     (block $btDone
+ *       (loop $bt
+ *         (br_if $btDone (i32.le_s (local.get $d) (i32.const 0)))
+ *         (local.set $prevOff (i32.load (i32.add (local.get $tOff) (i32.mul (i32.sub (local.get $d) (i32.const 1)) (i32.const 4)))))
+ *         (local.set $po (i32.load (i32.add (local.get $tLo) (i32.mul (i32.sub (local.get $d) (i32.const 1)) (i32.const 4)))))
+ *         (local.set $plen (i32.sub (i32.load (i32.add (local.get $tOff) (i32.mul (local.get $d) (i32.const 4)))) (local.get $prevOff)))
+ *         (local.set $k (i32.sub (local.get $x) (local.get $y)))
+ *         (local.set $iD (i32.sub (i32.sub (local.get $k) (i32.const 1)) (local.get $po)))
+ *         (local.set $iU (i32.sub (i32.add (local.get $k) (i32.const 1)) (local.get $po)))
+ *         (local.set $vDown (i32.const -2))
+ *         (if (i32.and (i32.ge_s (local.get $iD) (i32.const 0)) (i32.lt_s (local.get $iD) (local.get $plen)))
+ *           (then (local.set $vDown (i32.load (i32.add (local.get $tData) (i32.mul (i32.add (local.get $prevOff) (local.get $iD)) (i32.const 4)))))))
+ *         (local.set $vRight (i32.const -2))
+ *         (if (i32.and (i32.ge_s (local.get $iU) (i32.const 0)) (i32.lt_s (local.get $iU) (local.get $plen)))
+ *           (then (local.set $vRight (i32.load (i32.add (local.get $tData) (i32.mul (i32.add (local.get $prevOff) (local.get $iU)) (i32.const 4)))))))
+ *         ;; which move made this point: same decision as the forward pass
+ *         (if (i32.eq (local.get $k) (i32.sub (i32.const 0) (local.get $d)))
+ *           (then (local.set $isDel (i32.const 0)))
+ *           (else
+ *             (if (i32.eq (local.get $k) (local.get $d))
+ *               (then (local.set $isDel (i32.const 1)))
+ *               (else
+ *                 (local.set $delOk (i32.and (i32.ge_s (local.get $vDown) (i32.const 0)) (i32.lt_s (local.get $vDown) (local.get $N))))
+ *                 (local.set $insOk (i32.and (i32.ge_s (local.get $vRight) (i32.const 0))
+ *                   (i32.lt_s (i32.sub (local.get $vRight) (i32.add (local.get $k) (i32.const 1))) (local.get $M))))
+ *                 (if (i32.and (local.get $delOk) (local.get $insOk))
+ *                   (then (local.set $isDel (i32.ge_s (i32.add (local.get $vDown) (i32.const 1)) (local.get $vRight))))
+ *                   (else (local.set $isDel (local.get $delOk))))))))
+ *         (if (local.get $isDel)
+ *           (then (local.set $px (i32.add (local.get $vDown) (i32.const 1))))
+ *           (else (local.set $px (local.get $vRight))))
+ *         (local.set $py (i32.sub (local.get $px) (local.get $k)))
+ *         ;; the snake from (px, py) to (x, y) is equal lines
+ *         (local.set $sn (i32.sub (local.get $x) (local.get $px)))
+ *         (block $snDone
+ *           (loop $snLoop
+ *             (br_if $snDone (i32.le_s (local.get $sn) (i32.const 0)))
+ *             (local.set $oi (i32.sub (local.get $oi) (i32.const 1)))
+ *             (i32.store8 (i32.add (local.get $ops) (local.get $oi)) (i32.const 0))
+ *             (local.set $sn (i32.sub (local.get $sn) (i32.const 1)))
+ *             (br $snLoop)))
+ *         (if (local.get $isDel)
+ *           (then
+ *             (local.set $oi (i32.sub (local.get $oi) (i32.const 1)))
+ *             (i32.store8 (i32.add (local.get $ops) (local.get $oi)) (i32.const 1))
+ *             (local.set $x (i32.sub (local.get $px) (i32.const 1)))
+ *             (local.set $y (local.get $py)))
+ *           (else
+ *             (local.set $oi (i32.sub (local.get $oi) (i32.const 1)))
+ *             (i32.store8 (i32.add (local.get $ops) (local.get $oi)) (i32.const 2))
+ *             (local.set $x (local.get $px))
+ *             (local.set $y (i32.sub (local.get $py) (i32.const 1)))))
+ *         (local.set $d (i32.sub (local.get $d) (i32.const 1)))
+ *         (br $bt)))
+ *     ;; level 0 is the snake from (0, 0) to (x, y): all equal lines
+ *     (block $zDone
+ *       (loop $zLoop
+ *         (br_if $zDone (i32.le_s (local.get $x) (i32.const 0)))
+ *         (local.set $oi (i32.sub (local.get $oi) (i32.const 1)))
+ *         (i32.store8 (i32.add (local.get $ops) (local.get $oi)) (i32.const 0))
+ *         (local.set $x (i32.sub (local.get $x) (i32.const 1)))
+ *         (br $zLoop)))
+ *     (local.get $oi)
+ *   ))
+ */
+
+const PIPELINE_WASM_B64 =
+  'AGFzbQEAAAABfgpgA39/fwF/YAJ/fwF/YAR/f39/AX9gCn9/f39/f39/f38Bf2APf39/f39/f39/f39/f39/AGAHf39/f39/fwF/YAl/f39/f39/f38Bf2ASf39/f39/f39/f39/f39/f39/AX9gBX9/f39/AX9gDX9/f39/f39/f39/f38BfwMPDgABAQIDBAUGBwAICQYFBQMBAAEGBgF/AUEACwdIBwZtZW1vcnkCAApjb3VudExpbmVzAAMLc3BsaXRJbnRlcm4ABQNkdWIACARlbWl0AAsHZm9yd2FyZAAMCWJhY2t0cmFjawANCsYrDmcBAn8gAkF8cSEEAkADQCADIARPDQEgACADaigCACABIANqKAIARwRAQQAPCyADQQRqIQMMAAsLAkADQCADIAJPDQEgACADai0AACABIANqLQAARwRAQQAPCyADQQFqIQMMAAsLQQELcAEDf0HFu/KIeCABcyECIAFBfHEhBAJAA0AgAyAETw0BIAIgACADaigCAHNBk4OACGwhAiADQQRqIQMMAAsLAkADQCADIAFPDQEgAiAAIANqLQAAc0GTg4AIbCECIANBAWohAwwACwsgAiACQQ12cwueAQEDfyABRQRAQQAPCwJAA0AgAkEEaiABSw0BIAAgAmooAgBBipSo0ABzIQQgAyAEQf/+/fsHcUH//v37B2ogBHJBf3NBgIGChHhxaWohAyACQQRqIQIMAAsLAkADQCACIAFPDQEgACACai0AAEEKRgRAIANBAWohAwsgAkEBaiECDAALCyAAIAFBAWtqLQAAQQpGBEAgAw8LIANBAWoLDwAgACABEAIgAiADEAJqC5YEAQ9/AkADQCALIAFPDQEgASEMQQAhDSALIQoCQANAIApBBGogAUsNASAAIApqKAIAQYqUqNAAcyETIBNB//79+wdxQf/+/fsHaiATckF/c0GAgYKEeHEhEiASBEAgCiASaEEDdmohDEEBIQ0MAgsgCkEEaiEKDAALCyANRQRAAkADQCAKIAFPDQEgACAKai0AAEEKRgRAIAohDEEBIQ0MAgsgCkEBaiEKDAALCwsgDCALayEPIAAgC2ohGCAPQQRPBEAgGCgCACAPc0GTg4AIbCEQIBAgGCAPQQF2QXxxaigCAHNBvdzKlXxsIRAgECAYIA9BBGtqKAIAc0Gv1tO+AmwhEAVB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';
+
+let pipeInst = null;
+try {
+  const bytes = Uint8Array.from(atob(PIPELINE_WASM_B64), (c) => c.charCodeAt(0));
+  pipeInst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+} catch (e) {
+  pipeInst = null;
+}
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+function runPipe(input) {
+  const inst = pipeInst;
+  const mem = inst.exports.memory;
+  const ob = utf8Encoder.encode(input.old);
+  const nb = utf8Encoder.encode(input.new);
+  const inOld = 1024;
+  const inNew = (inOld + ob.length + 64 + 3) & ~3;
+  const inputsEnd = inNew + nb.length;
+  if (mem.buffer.byteLength < inputsEnd) {
+    mem.grow(Math.ceil((inputsEnd - mem.buffer.byteLength) / 65536));
+  }
+  const u8 = new Uint8Array(mem.buffer);
+  u8.set(ob, inOld);
+  u8.set(nb, inNew);
+  const totalLines = inst.exports.countLines(inOld, ob.length, inNew, nb.length);
+  let tableSize = 2;
+  while (tableSize < totalLines * 2 + 2) tableSize *= 2;
+  const maxLines = totalLines + 2;
+  const aIds = (inputsEnd + 64 + 3) & ~3;
+  const offA = aIds + 4 * (maxLines + 1);
+  const lenA = offA + 4 * maxLines;
+  const bIds = lenA + 4 * maxLines;
+  const offB = bIds + 4 * (maxLines + 1);
+  const lenB = offB + 4 * maxLines;
+  const htId = lenB + 4 * maxLines;
+  const htPtr = htId + 4 * tableSize;
+  const htLen = htPtr + 4 * tableSize;
+  const out = htLen + 4 * tableSize;
+  // Anchor-bound scratch (sized by upper bounds on lines and ids).
+  const maxIds = 2 * maxLines + 4;
+  const cntA = out + 32;
+  const cntB = cntA + 4 * maxIds;
+  const posB = cntB + 4 * maxIds;
+  const candI = posB + 4 * maxIds;
+  const candJ = candI + 4 * maxLines;
+  const tails = candJ + 4 * maxLines;
+  const tailsIdx = tails + 4 * maxLines;
+  const prev = tailsIdx + 4 * maxLines;
+  const ancI = prev + 4 * maxLines;
+  const ancJ = ancI + 4 * maxLines;
+  const scratchV = ancJ + 4 * maxLines;
+  const rowA = scratchV + 4 * 1005;
+  const rowB = rowA + 4 * 49;
+  // Search regions; the trace region is last (forward grows memory).
+  const vOff = rowB + 4 * 49;
+  const maxD = totalLines + 2;
+  const tOffOff = vOff + 4 * (2 * maxD + 1);
+  const tLoOff = tOffOff + 4 * (maxD + 1);
+  const opsOff = tLoOff + 4 * (maxD + 1);
+  const tDataOff = opsOff + maxD + 64;
+  if (mem.buffer.byteLength < tDataOff) {
+    mem.grow(Math.ceil((tDataOff - mem.buffer.byteLength) / 65536));
+  }
+  inst.exports.splitIntern(inOld, ob.length, inNew, nb.length, aIds, offA, lenA, bIds, offB, lenB, htId, htPtr, htLen, tableSize, out);
+  let i32 = new Int32Array(mem.buffer);
+  const n = i32[out / 4];
+  const m = i32[out / 4 + 1];
+  const p = i32[out / 4 + 2];
+  const s = i32[out / 4 + 3];
+  const idCount = i32[out / 4 + 4];
+  const N = n - p - s;
+  const M = m - p - s;
+  if (N === 0 || M === 0) return null;
+  const aMid = aIds + 4 * p;
+  const bMid = bIds + 4 * p;
+  let Dub = inst.exports.dub(aMid, bMid, N, M, idCount, cntA, cntB, posB, candI, candJ, tails, tailsIdx, prev, ancI, ancJ, scratchV, rowA, rowB);
+  const maxDm = N + M;
+  if (Dub < 0 || Dub > maxDm) Dub = maxDm;
+  if (Dub > 16384) return null;
+  // The search reads one past each middle as a sentinel; swap the real
+  // ids there for the sentinels and restore them afterwards.
+  i32 = new Int32Array(mem.buffer);
+  const saveA = i32[aMid / 4 + N];
+  const saveB = i32[bMid / 4 + M];
+  i32[aMid / 4 + N] = -1;
+  i32[bMid / 4 + M] = -2;
+  i32.fill(-2, vOff / 4, vOff / 4 + 2 * maxDm + 1);
+  const D = inst.exports.forward(aMid, bMid, vOff, tOffOff, tLoOff, tDataOff, N, M, Dub);
+  i32[aMid / 4 + N] = saveA;
+  i32[bMid / 4 + M] = saveB;
+  if (D < 0) return null;
+  const oi = inst.exports.backtrack(opsOff, tOffOff, tLoOff, tDataOff, N, M, D);
+  const midLen = maxDm - oi;
+  // Assemble the full op list in the trace region (no longer needed)
+  // and let the module write the patch text itself; JS only decodes.
+  const totalOps = p + midLen + s;
+  const fullOff = tDataOff;
+  const u8b = new Uint8Array(mem.buffer);
+  u8b.fill(0, fullOff, fullOff + p);
+  u8b.set(new Uint8Array(mem.buffer, opsOff + oi, midLen), fullOff + p);
+  u8b.fill(0, fullOff + p + midLen, fullOff + totalOps);
+  const runsOff = fullOff + totalOps + 64;
+  const numBuf = runsOff + 20 * (totalOps + 2);
+  const outBase = numBuf + 64;
+  const outBound = ob.length + nb.length + 3 * (n + m) + 8192;
+  if (mem.buffer.byteLength < outBase + outBound) {
+    mem.grow(Math.ceil((outBase + outBound - mem.buffer.byteLength) / 65536));
+  }
+  const oldBare = ob.length > 0 && ob[ob.length - 1] !== 10 ? 1 : 0;
+  const newBare = nb.length > 0 && nb[nb.length - 1] !== 10 ? 1 : 0;
+  const outLen = inst.exports.emit(fullOff, totalOps, n, m, offA, lenA, offB, lenB, oldBare, newBare, runsOff, numBuf, outBase);
+  return utf8Decoder.decode(new Uint8Array(mem.buffer, outBase, outLen));
+}
+
+export function run(input) {
+  if (pipeInst && typeof input.old === 'string' && typeof input.new === 'string' &&
+      input.old.isWellFormed() && input.new.isWellFormed()) {
+    try {
+      const r = runPipe(input);
+      if (r !== null) return r;
+    } catch (e) {
+      // fall through to the JS implementation
+    }
+  }
+  return runV5(input);
 }
