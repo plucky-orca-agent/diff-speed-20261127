@@ -281,10 +281,14 @@ function myers(a, b, idCount) {
       }
       V[j] = x;
       vDown = vRight;
-      if (x === N && y === M) {
-        D = d;
-        break outer;
-      }
+    }
+    // (N, M) lies on diagonal kt and is reached at a level with kt's
+    // parity, so the search is over exactly when that diagonal's
+    // frontier reaches x == N at this level; checking once per level
+    // keeps a per-step test out of the hot loop.
+    if (V[off + kt] === N) {
+      D = d;
+      break outer;
     }
     trace[d] = V.slice(off + kLo, off + kHi + 1);
     traceLo[d] = kLo;
