@@ -1629,6 +1629,613 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  *     (i32.const -1)
  *   )
  * 
+ * 
+ *   ;; Follow the equal-line snake from (x, y). $la/$lb are the line ids
+ *   ;; at (x, y), already loaded; returns the furthest x reached.
+ *   (func $snakeP (param $ap i32) (param $bp i32) (param $x i32) (param $y i32) (param $la i32) (param $lb i32) (result i32)
+ *     (local $lx i32) (local $ly i32) (local $la2 i32) (local $lb2 i32)
+ *     (local.set $lx (local.get $x))
+ *     (local.set $ly (local.get $y))
+ *     (local.set $la2 (local.get $la))
+ *     (local.set $lb2 (local.get $lb))
+ *     (block $done
+ *       (loop $sn
+ *         (br_if $done (i32.ne (local.get $la2) (local.get $lb2)))
+ *         (local.set $lx (i32.add (local.get $lx) (i32.const 1)))
+ *         (local.set $ly (i32.add (local.get $ly) (i32.const 1)))
+ *         (local.set $la2 (i32.load (i32.add (local.get $ap) (i32.mul (local.get $lx) (i32.const 4)))))
+ *         (local.set $lb2 (i32.load (i32.add (local.get $bp) (i32.mul (local.get $ly) (i32.const 4)))))
+ *         (br $sn)))
+ *     (local.get $lx)
+ *   )
+ * 
+ * (func (export "forward2")
+ *     (param $ap i32) (param $bp i32) (param $v i32) (param $tOff i32) (param $tLo i32) (param $tData i32)
+ *     (param $N i32) (param $M i32) (param $Dub i32)
+ *     (result i32)
+ *     (local $maxD i32) (local $off i32) (local $kt i32) (local $d i32)
+ *     (local $half i32) (local $kLo i32) (local $kHi i32)
+ *     (local $j i32) (local $jEnd i32)
+ *     (local $vDown i32) (local $vRight i32) (local $delX i32) (local $x i32) (local $y i32)
+ *     (local $k i32) (local $cursor i32) (local $delOk i32) (local $insOk i32) (local $count i32)
+ *     (local $lim i32)
+ *     (local $need i32) (local $have i32)
+ *     (local $jP i32) (local $xP i32) (local $yP i32) (local $laP i32) (local $lbP i32)
+ *     (local $la i32) (local $lb i32) (local $hasP i32)
+ * 
+ *     (local.set $maxD (i32.add (local.get $N) (local.get $M)))
+ *     (local.set $off (local.get $maxD))
+ *     (local.set $kt (i32.sub (local.get $N) (local.get $M)))
+ *     ;; V[off+1] = 0 (the rest of V was pre-filled with -2 by the caller)
+ *     (i32.store (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (i32.const 1)) (i32.const 4))) (i32.const 0))
+ *     (local.set $cursor (i32.const 0))
+ *     (local.set $d (i32.const 0))
+ *     (block $done
+ *       (loop $levels
+ *         (br_if $done (i32.gt_s (local.get $d) (local.get $maxD)))
+ *         ;; band for this level: half = Dub - d (floored at 0)
+ *         (local.set $half (i32.sub (local.get $Dub) (local.get $d)))
+ *         (if (i32.lt_s (local.get $half) (i32.const 0)) (then (local.set $half (i32.const 0))))
+ *         (local.set $kLo (i32.sub (local.get $kt) (local.get $half)))
+ *         (if (i32.lt_s (local.get $kLo) (i32.sub (i32.const 0) (local.get $d)))
+ *           (then (local.set $kLo (i32.sub (i32.const 0) (local.get $d)))))
+ *         (local.set $kHi (i32.add (local.get $kt) (local.get $half)))
+ *         (if (i32.gt_s (local.get $kHi) (local.get $d)) (then (local.set $kHi (local.get $d))))
+ *         (if (i32.and (i32.add (local.get $kLo) (local.get $d)) (i32.const 1))
+ *           (then (local.set $kLo (i32.add (local.get $kLo) (i32.const 1)))))
+ *         (if (i32.and (i32.add (local.get $kHi) (local.get $d)) (i32.const 1))
+ *           (then (local.set $kHi (i32.sub (local.get $kHi) (i32.const 1)))))
+ *         (if (i32.gt_s (local.get $kLo) (local.get $kHi))
+ *           (then
+ *             ;; defensive widen (unreachable for a valid bound): Dub = maxD
+ *             (local.set $Dub (local.get $maxD))
+ *             (local.set $half (i32.sub (local.get $Dub) (local.get $d)))
+ *             (local.set $kLo (i32.sub (local.get $kt) (local.get $half)))
+ *             (if (i32.lt_s (local.get $kLo) (i32.sub (i32.const 0) (local.get $d)))
+ *               (then (local.set $kLo (i32.sub (i32.const 0) (local.get $d)))))
+ *             (local.set $kHi (i32.add (local.get $kt) (local.get $half)))
+ *             (if (i32.gt_s (local.get $kHi) (local.get $d)) (then (local.set $kHi (local.get $d))))
+ *             (if (i32.and (i32.add (local.get $kLo) (local.get $d)) (i32.const 1))
+ *               (then (local.set $kLo (i32.add (local.get $kLo) (i32.const 1)))))
+ *             (if (i32.and (i32.add (local.get $kHi) (local.get $d)) (i32.const 1))
+ *               (then (local.set $kHi (i32.sub (local.get $kHi) (i32.const 1)))))
+ *           ))
+ *         ;; one level: j walks the V index of diagonals kLo..kHi step 2
+ *         (local.set $j (i32.add (local.get $off) (local.get $kLo)))
+ *         (local.set $jEnd (i32.add (local.get $off) (local.get $kHi)))
+ *         (local.set $lim (i32.add (local.get $M) (local.get $kLo)))
+ *         (local.set $vDown (i32.load (i32.add (local.get $v) (i32.mul (i32.sub (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *         (local.set $hasP (i32.const 0))
+ *         (block $rowDone
+ *           (loop $cols
+ *             (br_if $rowDone (i32.gt_s (local.get $j) (local.get $jEnd)))
+ *             (local.set $vRight (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *             (local.set $delX (i32.add (local.get $vDown) (i32.const 1)))
+ *             (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight))))
+ *             (if (i32.or (i32.gt_u (local.get $x) (local.get $N)) (i32.gt_s (local.get $x) (local.get $lim)))
+ *               (then
+ *                 ;; a move would pass a text's end: keep the valid move only
+ *                 (local.set $k (i32.sub (local.get $j) (local.get $off)))
+ *                 (local.set $delOk (i32.and (i32.ge_s (local.get $vDown) (i32.const 0)) (i32.lt_s (local.get $vDown) (local.get $N))))
+ *                 (local.set $insOk (i32.and (i32.ge_s (local.get $vRight) (i32.const 0))
+ *                   (i32.lt_s (i32.sub (local.get $vRight) (i32.add (local.get $k) (i32.const 1))) (local.get $M))))
+ *                 (if (i32.and (local.get $delOk) (local.get $insOk))
+ *                   (then (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight)))))
+ *                   (else
+ *                     (if (local.get $delOk)
+ *                       (then (local.set $x (i32.add (local.get $vDown) (i32.const 1))))
+ *                       (else
+ *                         (if (local.get $insOk)
+ *                           (then (local.set $x (local.get $vRight)))
+ *                           (else
+ *                             ;; unreachable diagonal: flush the pending
+ *                             ;; column, then mark -2 and move on
+ *                             (if (local.get $hasP)
+ *                               (then (i32.store (i32.add (local.get $v) (i32.mul (local.get $jP) (i32.const 4)))
+ *                                 (call $snakeP (local.get $ap) (local.get $bp) (local.get $xP) (local.get $yP) (local.get $laP) (local.get $lbP)))))
+ *                             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (i32.const -2))
+ *                             (local.set $hasP (i32.const 0))
+ *                             (local.set $vDown (local.get $vRight))
+ *                             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *                             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                             (br $cols)
+ *                           ))))))
+ *               ))
+ *             ;; valid move: compute y and issue this column's first snake
+ *             ;; loads now; they overlap with the pending column's resolve
+ *             (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *             (local.set $la (i32.load (i32.add (local.get $ap) (i32.mul (local.get $x) (i32.const 4)))))
+ *             (local.set $lb (i32.load (i32.add (local.get $bp) (i32.mul (local.get $y) (i32.const 4)))))
+ *             ;; resolve the pending column (its snake loads were issued
+ *             ;; one column ago) and store its furthest point
+ *             (if (local.get $hasP)
+ *               (then (i32.store (i32.add (local.get $v) (i32.mul (local.get $jP) (i32.const 4)))
+ *                 (call $snakeP (local.get $ap) (local.get $bp) (local.get $xP) (local.get $yP) (local.get $laP) (local.get $lbP)))))
+ *             ;; this column becomes the pending one
+ *             (local.set $jP (local.get $j))
+ *             (local.set $xP (local.get $x))
+ *             (local.set $yP (local.get $y))
+ *             (local.set $laP (local.get $la))
+ *             (local.set $lbP (local.get $lb))
+ *             (local.set $hasP (i32.const 1))
+ *             (local.set $vDown (local.get $vRight))
+ *             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *             (br $cols)))
+ *         ;; flush the last pending column before the goal check
+ *         (if (local.get $hasP)
+ *           (then (i32.store (i32.add (local.get $v) (i32.mul (local.get $jP) (i32.const 4)))
+ *             (call $snakeP (local.get $ap) (local.get $bp) (local.get $xP) (local.get $yP) (local.get $laP) (local.get $lbP)))))
+ *         ;; termination: the goal diagonal reached the end of the old text
+ *         (if (i32.eq (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (local.get $kt)) (i32.const 4)))) (local.get $N))
+ *           (then
+ *             ;; tOff[D] = cursor: sentinel so backtrack can size level D-1
+ *             (i32.store (i32.add (local.get $tOff) (i32.mul (local.get $d) (i32.const 4))) (local.get $cursor))
+ *             (return (local.get $d))
+ *           ))
+ *         ;; keep this level's band slice for the backtrack (growing memory
+ *         ;; on demand: the trace region is last, so it can extend freely)
+ *         (local.set $count (i32.add (i32.sub (local.get $kHi) (local.get $kLo)) (i32.const 1)))
+ *         (local.set $need (i32.add (local.get $tData) (i32.mul (i32.add (local.get $cursor) (local.get $count)) (i32.const 4))))
+ *         (local.set $have (i32.mul (memory.size) (i32.const 65536)))
+ *         (if (i32.gt_u (local.get $need) (local.get $have))
+ *           (then
+ *             (if (i32.eq (memory.grow (i32.add (i32.div_u (i32.sub (local.get $need) (local.get $have)) (i32.const 65536)) (i32.const 65))) (i32.const -1))
+ *               (then (return (i32.const -2))))
+ *           ))
+ *         (i32.store (i32.add (local.get $tOff) (i32.mul (local.get $d) (i32.const 4))) (local.get $cursor))
+ *         (i32.store (i32.add (local.get $tLo) (i32.mul (local.get $d) (i32.const 4))) (local.get $kLo))
+ *         (memory.copy
+ *           (i32.add (local.get $tData) (i32.mul (local.get $cursor) (i32.const 4)))
+ *           (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (local.get $kLo)) (i32.const 4)))
+ *           (i32.mul (local.get $count) (i32.const 4)))
+ *         (local.set $cursor (i32.add (local.get $cursor) (local.get $count)))
+ *         (local.set $d (i32.add (local.get $d) (i32.const 1)))
+ *         (br $levels)))
+ *     (i32.const -1)
+ *   )
+ * (func (export "forward3")
+ *     (param $ap i32) (param $bp i32) (param $v i32) (param $tOff i32) (param $tLo i32) (param $tData i32)
+ *     (param $N i32) (param $M i32) (param $Dub i32)
+ *     (result i32)
+ *     (local $maxD i32) (local $off i32) (local $kt i32) (local $d i32)
+ *     (local $half i32) (local $kLo i32) (local $kHi i32)
+ *     (local $j i32) (local $jEnd i32)
+ *     (local $vDown i32) (local $vRight i32) (local $delX i32) (local $x i32) (local $y i32)
+ *     (local $k i32) (local $cursor i32) (local $delOk i32) (local $insOk i32) (local $count i32)
+ *     (local $lim i32)
+ *     (local $need i32) (local $have i32)
+ * 
+ *     (local.set $maxD (i32.add (local.get $N) (local.get $M)))
+ *     (local.set $off (local.get $maxD))
+ *     (local.set $kt (i32.sub (local.get $N) (local.get $M)))
+ *     ;; V[off+1] = 0 (the rest of V was pre-filled with -2 by the caller)
+ *     (i32.store (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (i32.const 1)) (i32.const 4))) (i32.const 0))
+ *     (local.set $cursor (i32.const 0))
+ *     (local.set $d (i32.const 0))
+ *     (block $done
+ *       (loop $levels
+ *         (br_if $done (i32.gt_s (local.get $d) (local.get $maxD)))
+ *         ;; band for this level: half = Dub - d (floored at 0)
+ *         (local.set $half (i32.sub (local.get $Dub) (local.get $d)))
+ *         (if (i32.lt_s (local.get $half) (i32.const 0)) (then (local.set $half (i32.const 0))))
+ *         (local.set $kLo (i32.sub (local.get $kt) (local.get $half)))
+ *         (if (i32.lt_s (local.get $kLo) (i32.sub (i32.const 0) (local.get $d)))
+ *           (then (local.set $kLo (i32.sub (i32.const 0) (local.get $d)))))
+ *         (local.set $kHi (i32.add (local.get $kt) (local.get $half)))
+ *         (if (i32.gt_s (local.get $kHi) (local.get $d)) (then (local.set $kHi (local.get $d))))
+ *         (if (i32.and (i32.add (local.get $kLo) (local.get $d)) (i32.const 1))
+ *           (then (local.set $kLo (i32.add (local.get $kLo) (i32.const 1)))))
+ *         (if (i32.and (i32.add (local.get $kHi) (local.get $d)) (i32.const 1))
+ *           (then (local.set $kHi (i32.sub (local.get $kHi) (i32.const 1)))))
+ *         (if (i32.gt_s (local.get $kLo) (local.get $kHi))
+ *           (then
+ *             ;; defensive widen (unreachable for a valid bound): Dub = maxD
+ *             (local.set $Dub (local.get $maxD))
+ *             (local.set $half (i32.sub (local.get $Dub) (local.get $d)))
+ *             (local.set $kLo (i32.sub (local.get $kt) (local.get $half)))
+ *             (if (i32.lt_s (local.get $kLo) (i32.sub (i32.const 0) (local.get $d)))
+ *               (then (local.set $kLo (i32.sub (i32.const 0) (local.get $d)))))
+ *             (local.set $kHi (i32.add (local.get $kt) (local.get $half)))
+ *             (if (i32.gt_s (local.get $kHi) (local.get $d)) (then (local.set $kHi (local.get $d))))
+ *             (if (i32.and (i32.add (local.get $kLo) (local.get $d)) (i32.const 1))
+ *               (then (local.set $kLo (i32.add (local.get $kLo) (i32.const 1)))))
+ *             (if (i32.and (i32.add (local.get $kHi) (local.get $d)) (i32.const 1))
+ *               (then (local.set $kHi (i32.sub (local.get $kHi) (i32.const 1)))))
+ *           ))
+ *         ;; one level: j walks the V index of diagonals kLo..kHi step 2
+ *         (local.set $j (i32.add (local.get $off) (local.get $kLo)))
+ *         (local.set $jEnd (i32.add (local.get $off) (local.get $kHi)))
+ *         (local.set $lim (i32.add (local.get $M) (local.get $kLo)))
+ *         (local.set $vDown (i32.load (i32.add (local.get $v) (i32.mul (i32.sub (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *                 (block $rowDone
+ *           (loop $cols
+ *             (br_if $rowDone (i32.gt_s (local.get $j) (local.get $jEnd)))
+ *             (block $h1Done
+ * 
+ *             (local.set $vRight (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *             (local.set $delX (i32.add (local.get $vDown) (i32.const 1)))
+ *             (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight))))
+ *             (if (i32.or (i32.gt_u (local.get $x) (local.get $N)) (i32.gt_s (local.get $x) (local.get $lim)))
+ *               (then
+ *                 ;; a move would pass a text's end: keep the valid move only
+ *                 (local.set $k (i32.sub (local.get $j) (local.get $off)))
+ *                 (local.set $delOk (i32.and (i32.ge_s (local.get $vDown) (i32.const 0)) (i32.lt_s (local.get $vDown) (local.get $N))))
+ *                 (local.set $insOk (i32.and (i32.ge_s (local.get $vRight) (i32.const 0))
+ *                   (i32.lt_s (i32.sub (local.get $vRight) (i32.add (local.get $k) (i32.const 1))) (local.get $M))))
+ *                 (if (i32.and (local.get $delOk) (local.get $insOk))
+ *                   (then (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight)))))
+ *                   (else
+ *                     (if (local.get $delOk)
+ *                       (then (local.set $x (i32.add (local.get $vDown) (i32.const 1))))
+ *                       (else
+ *                         (if (local.get $insOk)
+ *                           (then (local.set $x (local.get $vRight)))
+ *                           (else
+ *                             ;; unreachable diagonal: mark -2 and move on
+ *                             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (i32.const -2))
+ *                             (local.set $vDown (local.get $vRight))
+ *                             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *                             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                             (br $h1Done)
+ *                           ))))))
+ *                 (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *               ))
+ *             (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *             ;; snake: follow equal lines
+ *             (block $snakeDone
+ *               (loop $snake
+ *                 (br_if $snakeDone (i32.ne
+ *                   (i32.load (i32.add (local.get $ap) (i32.mul (local.get $x) (i32.const 4))))
+ *                   (i32.load (i32.add (local.get $bp) (i32.mul (local.get $y) (i32.const 4))))))
+ *                 (local.set $x (i32.add (local.get $x) (i32.const 1)))
+ *                 (local.set $y (i32.add (local.get $y) (i32.const 1)))
+ *                 (br $snake)))
+ *             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (local.get $x))
+ *             (local.set $vDown (local.get $vRight))
+ *             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                         )
+ *             (br_if $rowDone (i32.gt_s (local.get $j) (local.get $jEnd)))
+ * 
+ *             (local.set $vRight (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *             (local.set $delX (i32.add (local.get $vDown) (i32.const 1)))
+ *             (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight))))
+ *             (if (i32.or (i32.gt_u (local.get $x) (local.get $N)) (i32.gt_s (local.get $x) (local.get $lim)))
+ *               (then
+ *                 ;; a move would pass a text's end: keep the valid move only
+ *                 (local.set $k (i32.sub (local.get $j) (local.get $off)))
+ *                 (local.set $delOk (i32.and (i32.ge_s (local.get $vDown) (i32.const 0)) (i32.lt_s (local.get $vDown) (local.get $N))))
+ *                 (local.set $insOk (i32.and (i32.ge_s (local.get $vRight) (i32.const 0))
+ *                   (i32.lt_s (i32.sub (local.get $vRight) (i32.add (local.get $k) (i32.const 1))) (local.get $M))))
+ *                 (if (i32.and (local.get $delOk) (local.get $insOk))
+ *                   (then (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight)))))
+ *                   (else
+ *                     (if (local.get $delOk)
+ *                       (then (local.set $x (i32.add (local.get $vDown) (i32.const 1))))
+ *                       (else
+ *                         (if (local.get $insOk)
+ *                           (then (local.set $x (local.get $vRight)))
+ *                           (else
+ *                             ;; unreachable diagonal: mark -2 and move on
+ *                             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (i32.const -2))
+ *                             (local.set $vDown (local.get $vRight))
+ *                             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *                             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                             (br $cols)
+ *                           ))))))
+ *                 (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *               ))
+ *             (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *             ;; snake: follow equal lines
+ *             (block $snakeDone
+ *               (loop $snake
+ *                 (br_if $snakeDone (i32.ne
+ *                   (i32.load (i32.add (local.get $ap) (i32.mul (local.get $x) (i32.const 4))))
+ *                   (i32.load (i32.add (local.get $bp) (i32.mul (local.get $y) (i32.const 4))))))
+ *                 (local.set $x (i32.add (local.get $x) (i32.const 1)))
+ *                 (local.set $y (i32.add (local.get $y) (i32.const 1)))
+ *                 (br $snake)))
+ *             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (local.get $x))
+ *             (local.set $vDown (local.get $vRight))
+ *             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                         (br $cols)))
+ *         ;; termination: the goal diagonal reached the end of the old text
+ *         (if (i32.eq (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (local.get $kt)) (i32.const 4)))) (local.get $N))
+ *           (then
+ *             ;; tOff[D] = cursor: sentinel so backtrack can size level D-1
+ *             (i32.store (i32.add (local.get $tOff) (i32.mul (local.get $d) (i32.const 4))) (local.get $cursor))
+ *             (return (local.get $d))
+ *           ))
+ *         ;; keep this level's band slice for the backtrack (growing memory
+ *         ;; on demand: the trace region is last, so it can extend freely)
+ *         (local.set $count (i32.add (i32.sub (local.get $kHi) (local.get $kLo)) (i32.const 1)))
+ *         (local.set $need (i32.add (local.get $tData) (i32.mul (i32.add (local.get $cursor) (local.get $count)) (i32.const 4))))
+ *         (local.set $have (i32.mul (memory.size) (i32.const 65536)))
+ *         (if (i32.gt_u (local.get $need) (local.get $have))
+ *           (then
+ *             (if (i32.eq (memory.grow (i32.add (i32.div_u (i32.sub (local.get $need) (local.get $have)) (i32.const 65536)) (i32.const 65))) (i32.const -1))
+ *               (then (return (i32.const -2))))
+ *           ))
+ *         (i32.store (i32.add (local.get $tOff) (i32.mul (local.get $d) (i32.const 4))) (local.get $cursor))
+ *         (i32.store (i32.add (local.get $tLo) (i32.mul (local.get $d) (i32.const 4))) (local.get $kLo))
+ *         (memory.copy
+ *           (i32.add (local.get $tData) (i32.mul (local.get $cursor) (i32.const 4)))
+ *           (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (local.get $kLo)) (i32.const 4)))
+ *           (i32.mul (local.get $count) (i32.const 4)))
+ *         (local.set $cursor (i32.add (local.get $cursor) (local.get $count)))
+ *         (local.set $d (i32.add (local.get $d) (i32.const 1)))
+ *         (br $levels)))
+ *     (i32.const -1)
+ *   )
+ * (func (export "forward4")
+ *     (param $ap i32) (param $bp i32) (param $v i32) (param $tOff i32) (param $tLo i32) (param $tData i32)
+ *     (param $N i32) (param $M i32) (param $Dub i32)
+ *     (result i32)
+ *     (local $maxD i32) (local $off i32) (local $kt i32) (local $d i32)
+ *     (local $half i32) (local $kLo i32) (local $kHi i32)
+ *     (local $j i32) (local $jEnd i32)
+ *     (local $vDown i32) (local $vRight i32) (local $delX i32) (local $x i32) (local $y i32)
+ *     (local $k i32) (local $cursor i32) (local $delOk i32) (local $insOk i32) (local $count i32)
+ *     (local $lim i32)
+ *     (local $need i32) (local $have i32)
+ * 
+ *     (local.set $maxD (i32.add (local.get $N) (local.get $M)))
+ *     (local.set $off (local.get $maxD))
+ *     (local.set $kt (i32.sub (local.get $N) (local.get $M)))
+ *     ;; V[off+1] = 0 (the rest of V was pre-filled with -2 by the caller)
+ *     (i32.store (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (i32.const 1)) (i32.const 4))) (i32.const 0))
+ *     (local.set $cursor (i32.const 0))
+ *     (local.set $d (i32.const 0))
+ *     (block $done
+ *       (loop $levels
+ *         (br_if $done (i32.gt_s (local.get $d) (local.get $maxD)))
+ *         ;; band for this level: half = Dub - d (floored at 0)
+ *         (local.set $half (i32.sub (local.get $Dub) (local.get $d)))
+ *         (if (i32.lt_s (local.get $half) (i32.const 0)) (then (local.set $half (i32.const 0))))
+ *         (local.set $kLo (i32.sub (local.get $kt) (local.get $half)))
+ *         (if (i32.lt_s (local.get $kLo) (i32.sub (i32.const 0) (local.get $d)))
+ *           (then (local.set $kLo (i32.sub (i32.const 0) (local.get $d)))))
+ *         (local.set $kHi (i32.add (local.get $kt) (local.get $half)))
+ *         (if (i32.gt_s (local.get $kHi) (local.get $d)) (then (local.set $kHi (local.get $d))))
+ *         (if (i32.and (i32.add (local.get $kLo) (local.get $d)) (i32.const 1))
+ *           (then (local.set $kLo (i32.add (local.get $kLo) (i32.const 1)))))
+ *         (if (i32.and (i32.add (local.get $kHi) (local.get $d)) (i32.const 1))
+ *           (then (local.set $kHi (i32.sub (local.get $kHi) (i32.const 1)))))
+ *         (if (i32.gt_s (local.get $kLo) (local.get $kHi))
+ *           (then
+ *             ;; defensive widen (unreachable for a valid bound): Dub = maxD
+ *             (local.set $Dub (local.get $maxD))
+ *             (local.set $half (i32.sub (local.get $Dub) (local.get $d)))
+ *             (local.set $kLo (i32.sub (local.get $kt) (local.get $half)))
+ *             (if (i32.lt_s (local.get $kLo) (i32.sub (i32.const 0) (local.get $d)))
+ *               (then (local.set $kLo (i32.sub (i32.const 0) (local.get $d)))))
+ *             (local.set $kHi (i32.add (local.get $kt) (local.get $half)))
+ *             (if (i32.gt_s (local.get $kHi) (local.get $d)) (then (local.set $kHi (local.get $d))))
+ *             (if (i32.and (i32.add (local.get $kLo) (local.get $d)) (i32.const 1))
+ *               (then (local.set $kLo (i32.add (local.get $kLo) (i32.const 1)))))
+ *             (if (i32.and (i32.add (local.get $kHi) (local.get $d)) (i32.const 1))
+ *               (then (local.set $kHi (i32.sub (local.get $kHi) (i32.const 1)))))
+ *           ))
+ *         ;; one level: j walks the V index of diagonals kLo..kHi step 2
+ *         (local.set $j (i32.add (local.get $off) (local.get $kLo)))
+ *         (local.set $jEnd (i32.add (local.get $off) (local.get $kHi)))
+ *         (local.set $lim (i32.add (local.get $M) (local.get $kLo)))
+ *         (local.set $vDown (i32.load (i32.add (local.get $v) (i32.mul (i32.sub (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *                 (block $rowDone
+ *           (loop $cols
+ *             (br_if $rowDone (i32.gt_s (local.get $j) (local.get $jEnd)))
+ *             (block $h1Done
+ * 
+ *             (local.set $vRight (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *             (local.set $delX (i32.add (local.get $vDown) (i32.const 1)))
+ *             (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight))))
+ *             (if (i32.or (i32.gt_u (local.get $x) (local.get $N)) (i32.gt_s (local.get $x) (local.get $lim)))
+ *               (then
+ *                 ;; a move would pass a text's end: keep the valid move only
+ *                 (local.set $k (i32.sub (local.get $j) (local.get $off)))
+ *                 (local.set $delOk (i32.and (i32.ge_s (local.get $vDown) (i32.const 0)) (i32.lt_s (local.get $vDown) (local.get $N))))
+ *                 (local.set $insOk (i32.and (i32.ge_s (local.get $vRight) (i32.const 0))
+ *                   (i32.lt_s (i32.sub (local.get $vRight) (i32.add (local.get $k) (i32.const 1))) (local.get $M))))
+ *                 (if (i32.and (local.get $delOk) (local.get $insOk))
+ *                   (then (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight)))))
+ *                   (else
+ *                     (if (local.get $delOk)
+ *                       (then (local.set $x (i32.add (local.get $vDown) (i32.const 1))))
+ *                       (else
+ *                         (if (local.get $insOk)
+ *                           (then (local.set $x (local.get $vRight)))
+ *                           (else
+ *                             ;; unreachable diagonal: mark -2 and move on
+ *                             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (i32.const -2))
+ *                             (local.set $vDown (local.get $vRight))
+ *                             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *                             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                             (br $h1Done)
+ *                           ))))))
+ *                 (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *               ))
+ *             (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *             ;; snake: follow equal lines
+ *             (block $snakeDone
+ *               (loop $snake
+ *                 (br_if $snakeDone (i32.ne
+ *                   (i32.load (i32.add (local.get $ap) (i32.mul (local.get $x) (i32.const 4))))
+ *                   (i32.load (i32.add (local.get $bp) (i32.mul (local.get $y) (i32.const 4))))))
+ *                 (local.set $x (i32.add (local.get $x) (i32.const 1)))
+ *                 (local.set $y (i32.add (local.get $y) (i32.const 1)))
+ *                 (br $snake)))
+ *             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (local.get $x))
+ *             (local.set $vDown (local.get $vRight))
+ *             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                         )
+ *             (br_if $rowDone (i32.gt_s (local.get $j) (local.get $jEnd)))
+ *             (block $h2Done
+ * 
+ *             (local.set $vRight (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *             (local.set $delX (i32.add (local.get $vDown) (i32.const 1)))
+ *             (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight))))
+ *             (if (i32.or (i32.gt_u (local.get $x) (local.get $N)) (i32.gt_s (local.get $x) (local.get $lim)))
+ *               (then
+ *                 ;; a move would pass a text's end: keep the valid move only
+ *                 (local.set $k (i32.sub (local.get $j) (local.get $off)))
+ *                 (local.set $delOk (i32.and (i32.ge_s (local.get $vDown) (i32.const 0)) (i32.lt_s (local.get $vDown) (local.get $N))))
+ *                 (local.set $insOk (i32.and (i32.ge_s (local.get $vRight) (i32.const 0))
+ *                   (i32.lt_s (i32.sub (local.get $vRight) (i32.add (local.get $k) (i32.const 1))) (local.get $M))))
+ *                 (if (i32.and (local.get $delOk) (local.get $insOk))
+ *                   (then (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight)))))
+ *                   (else
+ *                     (if (local.get $delOk)
+ *                       (then (local.set $x (i32.add (local.get $vDown) (i32.const 1))))
+ *                       (else
+ *                         (if (local.get $insOk)
+ *                           (then (local.set $x (local.get $vRight)))
+ *                           (else
+ *                             ;; unreachable diagonal: mark -2 and move on
+ *                             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (i32.const -2))
+ *                             (local.set $vDown (local.get $vRight))
+ *                             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *                             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                             (br $h2Done)
+ *                           ))))))
+ *                 (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *               ))
+ *             (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *             ;; snake: follow equal lines
+ *             (block $snakeDone
+ *               (loop $snake
+ *                 (br_if $snakeDone (i32.ne
+ *                   (i32.load (i32.add (local.get $ap) (i32.mul (local.get $x) (i32.const 4))))
+ *                   (i32.load (i32.add (local.get $bp) (i32.mul (local.get $y) (i32.const 4))))))
+ *                 (local.set $x (i32.add (local.get $x) (i32.const 1)))
+ *                 (local.set $y (i32.add (local.get $y) (i32.const 1)))
+ *                 (br $snake)))
+ *             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (local.get $x))
+ *             (local.set $vDown (local.get $vRight))
+ *             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                         )
+ *             (br_if $rowDone (i32.gt_s (local.get $j) (local.get $jEnd)))
+ *             (block $h3Done
+ * 
+ *             (local.set $vRight (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *             (local.set $delX (i32.add (local.get $vDown) (i32.const 1)))
+ *             (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight))))
+ *             (if (i32.or (i32.gt_u (local.get $x) (local.get $N)) (i32.gt_s (local.get $x) (local.get $lim)))
+ *               (then
+ *                 ;; a move would pass a text's end: keep the valid move only
+ *                 (local.set $k (i32.sub (local.get $j) (local.get $off)))
+ *                 (local.set $delOk (i32.and (i32.ge_s (local.get $vDown) (i32.const 0)) (i32.lt_s (local.get $vDown) (local.get $N))))
+ *                 (local.set $insOk (i32.and (i32.ge_s (local.get $vRight) (i32.const 0))
+ *                   (i32.lt_s (i32.sub (local.get $vRight) (i32.add (local.get $k) (i32.const 1))) (local.get $M))))
+ *                 (if (i32.and (local.get $delOk) (local.get $insOk))
+ *                   (then (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight)))))
+ *                   (else
+ *                     (if (local.get $delOk)
+ *                       (then (local.set $x (i32.add (local.get $vDown) (i32.const 1))))
+ *                       (else
+ *                         (if (local.get $insOk)
+ *                           (then (local.set $x (local.get $vRight)))
+ *                           (else
+ *                             ;; unreachable diagonal: mark -2 and move on
+ *                             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (i32.const -2))
+ *                             (local.set $vDown (local.get $vRight))
+ *                             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *                             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                             (br $h3Done)
+ *                           ))))))
+ *                 (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *               ))
+ *             (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *             ;; snake: follow equal lines
+ *             (block $snakeDone
+ *               (loop $snake
+ *                 (br_if $snakeDone (i32.ne
+ *                   (i32.load (i32.add (local.get $ap) (i32.mul (local.get $x) (i32.const 4))))
+ *                   (i32.load (i32.add (local.get $bp) (i32.mul (local.get $y) (i32.const 4))))))
+ *                 (local.set $x (i32.add (local.get $x) (i32.const 1)))
+ *                 (local.set $y (i32.add (local.get $y) (i32.const 1)))
+ *                 (br $snake)))
+ *             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (local.get $x))
+ *             (local.set $vDown (local.get $vRight))
+ *             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                         )
+ *             (br_if $rowDone (i32.gt_s (local.get $j) (local.get $jEnd)))
+ * 
+ *             (local.set $vRight (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $j) (i32.const 1)) (i32.const 4)))))
+ *             (local.set $delX (i32.add (local.get $vDown) (i32.const 1)))
+ *             (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight))))
+ *             (if (i32.or (i32.gt_u (local.get $x) (local.get $N)) (i32.gt_s (local.get $x) (local.get $lim)))
+ *               (then
+ *                 ;; a move would pass a text's end: keep the valid move only
+ *                 (local.set $k (i32.sub (local.get $j) (local.get $off)))
+ *                 (local.set $delOk (i32.and (i32.ge_s (local.get $vDown) (i32.const 0)) (i32.lt_s (local.get $vDown) (local.get $N))))
+ *                 (local.set $insOk (i32.and (i32.ge_s (local.get $vRight) (i32.const 0))
+ *                   (i32.lt_s (i32.sub (local.get $vRight) (i32.add (local.get $k) (i32.const 1))) (local.get $M))))
+ *                 (if (i32.and (local.get $delOk) (local.get $insOk))
+ *                   (then (local.set $x (select (local.get $delX) (local.get $vRight) (i32.ge_s (local.get $delX) (local.get $vRight)))))
+ *                   (else
+ *                     (if (local.get $delOk)
+ *                       (then (local.set $x (i32.add (local.get $vDown) (i32.const 1))))
+ *                       (else
+ *                         (if (local.get $insOk)
+ *                           (then (local.set $x (local.get $vRight)))
+ *                           (else
+ *                             ;; unreachable diagonal: mark -2 and move on
+ *                             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (i32.const -2))
+ *                             (local.set $vDown (local.get $vRight))
+ *                             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *                             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                             (br $cols)
+ *                           ))))))
+ *                 (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *               ))
+ *             (local.set $y (i32.add (i32.sub (local.get $x) (local.get $j)) (local.get $off)))
+ *             ;; snake: follow equal lines
+ *             (block $snakeDone
+ *               (loop $snake
+ *                 (br_if $snakeDone (i32.ne
+ *                   (i32.load (i32.add (local.get $ap) (i32.mul (local.get $x) (i32.const 4))))
+ *                   (i32.load (i32.add (local.get $bp) (i32.mul (local.get $y) (i32.const 4))))))
+ *                 (local.set $x (i32.add (local.get $x) (i32.const 1)))
+ *                 (local.set $y (i32.add (local.get $y) (i32.const 1)))
+ *                 (br $snake)))
+ *             (i32.store (i32.add (local.get $v) (i32.mul (local.get $j) (i32.const 4))) (local.get $x))
+ *             (local.set $vDown (local.get $vRight))
+ *             (local.set $j (i32.add (local.get $j) (i32.const 2)))
+ *             (local.set $lim (i32.add (local.get $lim) (i32.const 2)))
+ *                         (br $cols)))
+ *         ;; termination: the goal diagonal reached the end of the old text
+ *         (if (i32.eq (i32.load (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (local.get $kt)) (i32.const 4)))) (local.get $N))
+ *           (then
+ *             ;; tOff[D] = cursor: sentinel so backtrack can size level D-1
+ *             (i32.store (i32.add (local.get $tOff) (i32.mul (local.get $d) (i32.const 4))) (local.get $cursor))
+ *             (return (local.get $d))
+ *           ))
+ *         ;; keep this level's band slice for the backtrack (growing memory
+ *         ;; on demand: the trace region is last, so it can extend freely)
+ *         (local.set $count (i32.add (i32.sub (local.get $kHi) (local.get $kLo)) (i32.const 1)))
+ *         (local.set $need (i32.add (local.get $tData) (i32.mul (i32.add (local.get $cursor) (local.get $count)) (i32.const 4))))
+ *         (local.set $have (i32.mul (memory.size) (i32.const 65536)))
+ *         (if (i32.gt_u (local.get $need) (local.get $have))
+ *           (then
+ *             (if (i32.eq (memory.grow (i32.add (i32.div_u (i32.sub (local.get $need) (local.get $have)) (i32.const 65536)) (i32.const 65))) (i32.const -1))
+ *               (then (return (i32.const -2))))
+ *           ))
+ *         (i32.store (i32.add (local.get $tOff) (i32.mul (local.get $d) (i32.const 4))) (local.get $cursor))
+ *         (i32.store (i32.add (local.get $tLo) (i32.mul (local.get $d) (i32.const 4))) (local.get $kLo))
+ *         (memory.copy
+ *           (i32.add (local.get $tData) (i32.mul (local.get $cursor) (i32.const 4)))
+ *           (i32.add (local.get $v) (i32.mul (i32.add (local.get $off) (local.get $kLo)) (i32.const 4)))
+ *           (i32.mul (local.get $count) (i32.const 4)))
+ *         (local.set $cursor (i32.add (local.get $cursor) (local.get $count)))
+ *         (local.set $d (i32.add (local.get $d) (i32.const 1)))
+ *         (br $levels)))
+ *     (i32.const -1)
+ *   )
  *   (func (export "backtrack")
  *     (param $ops i32) (param $tOff i32) (param $tLo i32) (param $tData i32)
  *     (param $N i32) (param $M i32) (param $D i32)
@@ -1709,7 +2316,7 @@ function emitPatch(oldPrep, newPrep, mid, p, s) {
  */
 
 const PIPELINE_WASM_B64 =
-  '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';
+  'AGFzbQEAAAABfgpgA39/fwF/YAJ/fwF/YAR/f39/AX9gDX9/f39/f39/f39/f38Bf2ASf39/f39/f39/f39/f39/f39/AGAHf39/f39/fwF/YAl/f39/f39/f38Bf2ATf39/f39/f39/f39/f39/f39/fwF/YAV/f39/fwF/YAZ/f39/f38BfwMTEgABAQIDBAUGBwAIAwYJBgYGBQUDAQABBgYBfwFBAAsHaQoGbWVtb3J5AgAKY291bnRMaW5lcwADC3NwbGl0SW50ZXJuAAUDZHViAAgEZW1pdAALB2ZvcndhcmQADAhmb3J3YXJkMgAOCGZvcndhcmQzAA8IZm9yd2FyZDQAEAliYWNrdHJhY2sAEQrqRxJnAQJ/IAJBfHEhBAJAA0AgAyAETw0BIAAgA2ooAgAgASADaigCAEcEQEEADwsgA0EEaiEDDAALCwJAA0AgAyACTw0BIAAgA2otAAAgASADai0AAEcEQEEADwsgA0EBaiEDDAALC0EBC3ABA39BxbvyiHggAXMhAiABQXxxIQQCQANAIAMgBE8NASACIAAgA2ooAgBzQZODgAhsIQIgA0EEaiEDDAALCwJAA0AgAyABTw0BIAIgACADai0AAHNBk4OACGwhAiADQQFqIQMMAAsLIAIgAkENdnMLngEBA38gAUUEQEEADwsCQANAIAJBBGogAUsNASAAIAJqKAIAQYqUqNAAcyEEIAMgBEH//v37B3FB//79+wdqIARyQX9zQYCBgoR4cWlqIQMgAkEEaiECDAALCwJAA0AgAiABTw0BIAAgAmotAABBCkYEQCADQQFqIQMLIAJBAWohAgwACwsgACABQQFrai0AAEEKRgRAIAMPCyADQQFqCw8AIAAgARACIAIgAxACagvxBAESfwJAA0AgDiABTw0BIAEhD0EAIRAgDiENAkADQCANQQRqIAFLDQEgACANaigCAEGKlKjQAHMhFiAWQf/+/fsHcUH//v37B2ogFnJBf3NBgIGChHhxIRUgFQRAIA0gFWhBA3ZqIQ9BASEQDAILIA1BBGohDQwACwsgEEUEQAJAA0AgDSABTw0BIAAgDWotAABBCkYEQCANIQ9BASEQDAILIA1BAWohDQwACwsLIA8gDmshEiAAIA5qIRsgEkEETwRAIBsoAgAgEnNBk4OACGwhEyATIBsgEkEBdkF8cWooAgBzQb3cypV8bCETIBMgGyASQQRraigCAHNBr9bTvgJsIRMFQcW78oh4IBJzIRNBACEUAkADQCAUIBJPDQEgEyAbIBRqLQAAc0GTg4AIbCETIBRBAWohFAwACwsLIBMgE0ENdnMhEyATIAhxIRdBACEeAkADQCAeQQFqIR4gHiAIQQFqSwRAIAxBATYCAEF/DwsgF0ECdCEYIAUgGGooAgAhGSAZQX9GBEAjACEaIAUgGGogGjYCACAGIBhqIBs2AgAgByAYaiASNgIAIwBBAWokAAwCCyAHIBhqKAIAIBJGIAYgGGooAgAgGyASEABxBEAgGSEaDAILIBdBAWogCHEhFwwACwsgAyARQQRsaiAbNgIAIAQgEUEEbGogEjYCACAaQQJsIBBqIRwgAiARQQRsaiAcNgIAIAogHEEIbGohHSAdQQRqKAIAIAtHBEAgHUEEaiALNgIAIB1BATYCAAUgHSAdKAIAQQFqNgIACyARQQFqIREgDyAQaiEODAALCyACIBFBBGxqIAk2AgAgEQvhAgEGfyANQQFrIRJBACQAIA5BFGpBADYCACAKQf8BIA1BBGz8CwAgACABIAQgBSAGIAogCyAMIBJBfyAPIBEgDkEUahAEIRMgE0F/RiEXIBdFBEAgAiADIAcgCCAJIAogCyAMIBJBfiAQIBEgDkEUahAEIRQgFEF/RiEXCyAXBEAgDkEANgIAIA5BBGpBADYCACAOQQhqQQA2AgAgDkEMakEANgIAIA5BEGpBADYCAAUCQANAIBUgE08NASAVIBRPDQEgBCAVQQRsaigCACAHIBVBBGxqKAIARw0BIBVBAWohFQwACwsCQANAIBYgEyAVa08NASAWIBQgFWtPDQEgBCATQQFrIBZrQQRsaigCACAHIBRBAWsgFmtBBGxqKAIARw0BIBZBAWohFgwACwsgDiATNgIAIA5BBGogFDYCACAOQQhqIBU2AgAgDkEMaiAWNgIAIA5BEGojAEECbDYCAAsLtwMBD38gAyACayEHIAUgBGshCCAHIAhqIQkgCSEKAkADQCAVQQIgCWxKDQEgBiAVQQRsakF+NgIAIBVBAWohFQwACwsgBiAKQQFqQQRsakEANgIAAkADQCALIAlKDQEgCiALayEMIAYgDEEBa0EEbGooAgAhDkEAIAtrIQ0CQANAIA0gC0oNASAGIAxBAWpBBGxqKAIAIQ8gDkEBaiEQIBAgDyAQIA9OGyERIBEgDWshEiARIAdLIBIgCEpyBEAgDkEATiAOIAdIcSETIA9BAE4gDyANQQFqayAISHEhFCATIBRxBEAgECAPIBAgD04bIREFIBMEQCAOQQFqIREFIBQEQCAPIREFIAYgDEEEbGpBfjYCACAPIQ4gDUECaiENIAxBAmohDAwECwsLIBEgDWshEgsCQANAIBEgB04NASASIAhODQEgACACIBFqQQRsaigCACABIAQgEmpBBGxqKAIARw0BIBFBAWohESASQQFqIRIMAAsLIAYgDEEEbGogETYCACAPIQ4gESAHRiASIAhGcQRAIAsPCyANQQJqIQ0gDEECaiEMDAALCyALQQFqIQsMAAsLIAkL6QMBCX8CQANAIAIgA04NASAEIAVODQEgACACQQRsaigCACABIARBBGxqKAIARw0BIAJBAWohAiAEQQFqIQQMAAsLAkADQCADIAJMDQEgBSAETA0BIAAgA0EBa0EEbGooAgAgASAFQQFrQQRsaigCAEcNASADQQFrIQMgBUEBayEFDAALCyADIAJrIQkgBSAEayEKIAlFBEAgCg8LIApFBEAgCQ8LIAlBMEwgCkEwTHEEQCAHIQ4gCCEPQQAhCwJAA0AgCyAKSg0BIA4gC0EEbGpBADYCACALQQFqIQsMAAsLQQEhCwJAA0AgCyAJSg0BIA9BADYCACAAIAIgC0EBa2pBBGxqKAIAIQ1BASEMAkADQCAMIApKDQEgDSABIAQgDEEBa2pBBGxqKAIARgRAIA8gDEEEbGogDiAMQQFrQQRsaigCAEEBajYCAAUgDyAMQQRsaiAOIAxBBGxqKAIAIA8gDEEBa0EEbGooAgAgDiAMQQRsaigCACAPIAxBAWtBBGxqKAIAThs2AgALIAxBAWohDAwACwsgDiEQIA8hDiAQIQ8gC0EBaiELDAALCyAOIApBBGxqKAIAIREgCSAKakECIBFsaw8LIAkgCmpB9ANMBEAgACABIAIgAyAEIAUgBhAGDwsgCSAKagvMBQETfyAHQQAgBEEEbPwLAEEAIRQCQANAIBQgA04NASABIBRBBGxqKAIAIRUgBiAVQQhsaiEaIBooAgBBACAaQQRqKAIAIBJGGyEcIBxBAUYEQCAHIBVBBGxqIBRBAWo2AgALIBRBAWohFAwACwtBACETAkADQCATIAJODQEgACATQQRsaigCACEVIAUgFUEIbGohGSAZKAIAQQAgGUEEaigCACASRhshGyAGIBVBCGxqIRogGigCAEEAIBpBBGooAgAgEkYbIRwgG0EBRiAcQQFGcQRAIAggFkEEbGogEzYCACAJIBZBBGxqIAcgFUEEbGooAgBBAWs2AgAgFkEBaiEWCyATQQFqIRMMAAsLIBZBCEgEQEF/DwtBACEYAkADQCAYIBZODQEgCSAYQQRsaigCACEUQQAhHSAXIR4CQANAIB0gHk4NASAdIB5qQQF2IR8gCiAfQQRsaigCACAUSARAIB9BAWohHQUgHyEeCwwACwsgHUEASgRAIAwgGEEEbGogCyAdQQFrQQRsaigCADYCAAUgDCAYQQRsakF/NgIACyAKIB1BBGxqIBQ2AgAgCyAdQQRsaiAYNgIAIB0gF0YEQCAXQQFqIRcLIBhBAWohGAwACwtBfyEYIBdBAEoEQCALIBdBAWtBBGxqKAIAIRgLIBdBAWshIAJAA0AgIEEASA0BIA0gIEEEbGogCCAYQQRsaigCADYCACAOICBBBGxqIAkgGEEEbGooAgA2AgAgDCAYQQRsaigCACEYICBBAWshIAwACwtBfyEiQX8hI0EAISACQANAICAgF0oNASAgIBdIBEAgDSAgQQRsaigCACEkIA4gIEEEbGooAgAhJQUgAiEkIAMhJQsgISAAIAEgIkEBaiAkICNBAWogJSAPIBAgERAHaiEhICEgAiADakoEQEF/DwsgJCEiICUhIyAgQQFqISAMAAsLICELTgEBfyABQRBqIQMCQANAIANBAWshAyADQTAgAkEKcGo6AAAgAkEKbiECIAJFDQEMAAsLIAAgAyABQRBqIANr/AoAACAAIAFBEGogA2tqC0cAIAAgAToAACAAQQFqIAIgA/wKAAAgACADQQFqaiEAIABBCjoAACAAQQFqIQAgBEUEQCAAQTJBAvwKAAAgAEECaiEACyAAC7QKASV/AkADQCANIAFPDQEgACANai0AAEUEQCAOQQFqIQ4gD0EBaiEPIA1BAWohDQUgDSETIA4hFCAPIRVBACEWQQAhFwJAA0AgDSABTw0BIAAgDWotAABFDQEgACANai0AAEEBRgRAIBZBAWohFiAOQQFqIQ4FIBdBAWohFyAPQQFqIQ8LIA1BAWohDQwACwsgECAWaiEQIBEgF2ohESAKIBJBFGxqIRggGCATNgIAIBhBBGogFDYCACAYQQhqIBY2AgAgGEEMaiAVNgIAIBhBEGogFzYCACASQQFqIRILDAALC0GcfyEaQQAhHAJAA0AgHCASTw0BIAogHEEUbGohGCAYQQRqKAIAIRQgFCAaa0EGSgRAIBlBAWohGQsgFCAYQQhqKAIAaiEaIBxBAWohHAwACwsgDCEbIBtBAEET/AoAACAbQRNqIAsgAhAJIRsgG0ETQQX8CgAAIBtBBWogCyADEAkhGyAbQRhBB/wKAAAgG0EHaiALIBkQCSEbIBtBH0EJ/AoAACAbQQlqIAsgEBAJIRsgG0EoQQr8CgAAIBtBCmogCyAREAkhGyAbQQo6AAAgG0EBaiEbQQAhHAJAA0AgHCASTw0BIBwhHQJAA0AgHUEBaiASTw0BIAogHUEUbGohGCAKIB1BAWpBFGxqITEgMUEEaigCACAYQQRqKAIAIBhBCGooAgBqa0EGSg0BIB1BAWohHQwACwsgCiAcQRRsaiEYIBhBBGooAgAhICAYQQhqKAIAISEgGEEMaigCACEiIAogHUEUbGohGCAYQQRqKAIAISMgGEEIaigCACEkIBhBDGooAgAhJSAYQRBqKAIAISYgIEEDICBBA0kbIScgAiAjICRqayEoIChBA0sEQEEDISgLICAgJ2shKSAjICRqIChqISogIiAnayErICUgJmogKGohLCAbQTRBAvwKAAAgG0ECaiALIClBAWoQCSEbIBtBIDoAACAbQQFqIAsgKiApaxAJIRsgG0EgOgAAIBtBAWogCyArQQFqEAkhGyAbQSA6AAAgG0EBaiALICwgK2sQCSEbIBtBCjoAACAbQQFqIRsgKSEtICshLkEAIR8CQANAIB8gJ08NASAbQT0gBCAtQQRsaigCACAFIC1BBGxqKAIAIC0gAkEBa0kgCEVyEAohGyAtQQFqIS0gLkEBaiEuIB9BAWohHwwACwsgHCEeAkADQCAeIB1LDQEgCiAeQRRsaiEwIDBBCGooAgAhFiAwQRBqKAIAIRdBACEfAkADQCAfIBZPDQEgG0EtIAQgLUEEbGooAgAgBSAtQQRsaigCACAtIAJBAWtJIAhFchAKIRsgLUEBaiEtIB9BAWohHwwACwtBACEfAkADQCAfIBdPDQEgG0ErIAYgLkEEbGooAgAgByAuQQRsaigCACAuIANBAWtJIAlFchAKIRsgLkEBaiEuIB9BAWohHwwACwsgHiAdSQRAIAogHkEBakEUbGohMSAxQQRqKAIAIDBBBGooAgAgMEEIaigCAGprIS9BACEfAkADQCAfIC9PDQEgG0E9IAQgLUEEbGooAgAgBSAtQQRsaigCACAtIAJBAWtJIAhFchAKIRsgLUEBaiEtIC5BAWohLiAfQQFqIR8MAAsLCyAeQQFqIR4MAAsLQQAhHwJAA0AgHyAoTw0BIBtBPSAEIC1BBGxqKAIAIAUgLUEEbGooAgAgLSACQQFrSSAIRXIQCiEbIC1BAWohLSAuQQFqIS4gH0EBaiEfDAALCyAdQQFqIRwMAAsLIBsgDGsL6QUBFn8gBiAHaiEJIAkhCiAGIAdrIQsgAiAKQQFqQQRsakEANgIAQQAhGEEAIQwCQANAIAwgCUoNASAIIAxrIQ0gDUEASARAQQAhDQsgCyANayEOIA5BACAMa0gEQEEAIAxrIQ4LIAsgDWohDyAPIAxKBEAgDCEPCyAOIAxqQQFxBEAgDkEBaiEOCyAPIAxqQQFxBEAgD0EBayEPCyAOIA9KBEAgCSEIIAggDGshDSALIA1rIQ4gDkEAIAxrSARAQQAgDGshDgsgCyANaiEPIA8gDEoEQCAMIQ8LIA4gDGpBAXEEQCAOQQFqIQ4LIA8gDGpBAXEEQCAPQQFrIQ8LCyAKIA5qIRAgCiAPaiERIAcgDmohHCACIBBBAWtBBGxqKAIAIRICQANAIBAgEUoNASACIBBBAWpBBGxqKAIAIRMgEkEBaiEUIBQgEyAUIBNOGyEVIBUgBksgFSAcSnIEQCAQIAprIRcgEkEATiASIAZIcSEZIBNBAE4gEyAXQQFqayAHSHEhGiAZIBpxBEAgFCATIBQgE04bIRUFIBkEQCASQQFqIRUFIBoEQCATIRUFIAIgEEEEbGpBfjYCACATIRIgEEECaiEQIBxBAmohHAwECwsLIBUgEGsgCmohFgsgFSAQayAKaiEWAkADQCAAIBVBBGxqKAIAIAEgFkEEbGooAgBHDQEgFUEBaiEVIBZBAWohFgwACwsgAiAQQQRsaiAVNgIAIBMhEiAQQQJqIRAgHEECaiEcDAALCyACIAogC2pBBGxqKAIAIAZGBEAgAyAMQQRsaiAYNgIAIAwPCyAPIA5rQQFqIRsgBSAYIBtqQQRsaiEdPwBBgIAEbCEeIB0gHksEQCAdIB5rQYCABG5BwQBqQABBf0YEQEF+DwsLIAMgDEEEbGogGDYCACAEIAxBBGxqIA42AgAgBSAYQQRsaiACIAogDmpBBGxqIBtBBGz8CgAAIBggG2ohGCAMQQFqIQwMAAsLQX8LTQEEfyACIQYgAyEHIAQhCCAFIQkCQANAIAggCUcNASAGQQFqIQYgB0EBaiEHIAAgBkEEbGooAgAhCCABIAdBBGxqKAIAIQkMAAsLIAYLtwYBHn8gBiAHaiEJIAkhCiAGIAdrIQsgAiAKQQFqQQRsakEANgIAQQAhGEEAIQwCQANAIAwgCUoNASAIIAxrIQ0gDUEASARAQQAhDQsgCyANayEOIA5BACAMa0gEQEEAIAxrIQ4LIAsgDWohDyAPIAxKBEAgDCEPCyAOIAxqQQFxBEAgDkEBaiEOCyAPIAxqQQFxBEAgD0EBayEPCyAOIA9KBEAgCSEIIAggDGshDSALIA1rIQ4gDkEAIAxrSARAQQAgDGshDgsgCyANaiEPIA8gDEoEQCAMIQ8LIA4gDGpBAXEEQCAOQQFqIQ4LIA8gDGpBAXEEQCAPQQFrIQ8LCyAKIA5qIRAgCiAPaiERIAcgDmohHCACIBBBAWtBBGxqKAIAIRJBACEmAkADQCAQIBFKDQEgAiAQQQFqQQRsaigCACETIBJBAWohFCAUIBMgFCATThshFSAVIAZLIBUgHEpyBEAgECAKayEXIBJBAE4gEiAGSHEhGSATQQBOIBMgF0EBamsgB0hxIRogGSAacQRAIBQgEyAUIBNOGyEVBSAZBEAgEkEBaiEVBSAaBEAgEyEVBSAmBEAgAiAfQQRsaiAAIAEgICAhICIgIxANNgIACyACIBBBBGxqQX42AgBBACEmIBMhEiAQQQJqIRAgHEECaiEcDAQLCwsLIBUgEGsgCmohFiAAIBVBBGxqKAIAISQgASAWQQRsaigCACElICYEQCACIB9BBGxqIAAgASAgICEgIiAjEA02AgALIBAhHyAVISAgFiEhICQhIiAlISNBASEmIBMhEiAQQQJqIRAgHEECaiEcDAALCyAmBEAgAiAfQQRsaiAAIAEgICAhICIgIxANNgIACyACIAogC2pBBGxqKAIAIAZGBEAgAyAMQQRsaiAYNgIAIAwPCyAPIA5rQQFqIRsgBSAYIBtqQQRsaiEdPwBBgIAEbCEeIB0gHksEQCAdIB5rQYCABG5BwQBqQABBf0YEQEF+DwsLIAMgDEEEbGogGDYCACAEIAxBBGxqIA42AgAgBSAYQQRsaiACIAogDmpBBGxqIBtBBGz8CgAAIBggG2ohGCAMQQFqIQwMAAsLQX8L+gcBFn8gBiAHaiEJIAkhCiAGIAdrIQsgAiAKQQFqQQRsakEANgIAQQAhGEEAIQwCQANAIAwgCUoNASAIIAxrIQ0gDUEASARAQQAhDQsgCyANayEOIA5BACAMa0gEQEEAIAxrIQ4LIAsgDWohDyAPIAxKBEAgDCEPCyAOIAxqQQFxBEAgDkEBaiEOCyAPIAxqQQFxBEAgD0EBayEPCyAOIA9KBEAgCSEIIAggDGshDSALIA1rIQ4gDkEAIAxrSARAQQAgDGshDgsgCyANaiEPIA8gDEoEQCAMIQ8LIA4gDGpBAXEEQCAOQQFqIQ4LIA8gDGpBAXEEQCAPQQFrIQ8LCyAKIA5qIRAgCiAPaiERIAcgDmohHCACIBBBAWtBBGxqKAIAIRICQANAIBAgEUoNAQJAIAIgEEEBakEEbGooAgAhEyASQQFqIRQgFCATIBQgE04bIRUgFSAGSyAVIBxKcgRAIBAgCmshFyASQQBOIBIgBkhxIRkgE0EATiATIBdBAWprIAdIcSEaIBkgGnEEQCAUIBMgFCATThshFQUgGQRAIBJBAWohFQUgGgRAIBMhFQUgAiAQQQRsakF+NgIAIBMhEiAQQQJqIRAgHEECaiEcDAQLCwsgFSAQayAKaiEWCyAVIBBrIApqIRYCQANAIAAgFUEEbGooAgAgASAWQQRsaigCAEcNASAVQQFqIRUgFkEBaiEWDAALCyACIBBBBGxqIBU2AgAgEyESIBBBAmohECAcQQJqIRwLIBAgEUoNASACIBBBAWpBBGxqKAIAIRMgEkEBaiEUIBQgEyAUIBNOGyEVIBUgBksgFSAcSnIEQCAQIAprIRcgEkEATiASIAZIcSEZIBNBAE4gEyAXQQFqayAHSHEhGiAZIBpxBEAgFCATIBQgE04bIRUFIBkEQCASQQFqIRUFIBoEQCATIRUFIAIgEEEEbGpBfjYCACATIRIgEEECaiEQIBxBAmohHAwECwsLIBUgEGsgCmohFgsgFSAQayAKaiEWAkADQCAAIBVBBGxqKAIAIAEgFkEEbGooAgBHDQEgFUEBaiEVIBZBAWohFgwACwsgAiAQQQRsaiAVNgIAIBMhEiAQQQJqIRAgHEECaiEcDAALCyACIAogC2pBBGxqKAIAIAZGBEAgAyAMQQRsaiAYNgIAIAwPCyAPIA5rQQFqIRsgBSAYIBtqQQRsaiEdPwBBgIAEbCEeIB0gHksEQCAdIB5rQYCABG5BwQBqQABBf0YEQEF+DwsLIAMgDEEEbGogGDYCACAEIAxBBGxqIA42AgAgBSAYQQRsaiACIAogDmpBBGxqIBtBBGz8CgAAIBggG2ohGCAMQQFqIQwMAAsLQX8LnAwBFn8gBiAHaiEJIAkhCiAGIAdrIQsgAiAKQQFqQQRsakEANgIAQQAhGEEAIQwCQANAIAwgCUoNASAIIAxrIQ0gDUEASARAQQAhDQsgCyANayEOIA5BACAMa0gEQEEAIAxrIQ4LIAsgDWohDyAPIAxKBEAgDCEPCyAOIAxqQQFxBEAgDkEBaiEOCyAPIAxqQQFxBEAgD0EBayEPCyAOIA9KBEAgCSEIIAggDGshDSALIA1rIQ4gDkEAIAxrSARAQQAgDGshDgsgCyANaiEPIA8gDEoEQCAMIQ8LIA4gDGpBAXEEQCAOQQFqIQ4LIA8gDGpBAXEEQCAPQQFrIQ8LCyAKIA5qIRAgCiAPaiERIAcgDmohHCACIBBBAWtBBGxqKAIAIRICQANAIBAgEUoNAQJAIAIgEEEBakEEbGooAgAhEyASQQFqIRQgFCATIBQgE04bIRUgFSAGSyAVIBxKcgRAIBAgCmshFyASQQBOIBIgBkhxIRkgE0EATiATIBdBAWprIAdIcSEaIBkgGnEEQCAUIBMgFCATThshFQUgGQRAIBJBAWohFQUgGgRAIBMhFQUgAiAQQQRsakF+NgIAIBMhEiAQQQJqIRAgHEECaiEcDAQLCwsgFSAQayAKaiEWCyAVIBBrIApqIRYCQANAIAAgFUEEbGooAgAgASAWQQRsaigCAEcNASAVQQFqIRUgFkEBaiEWDAALCyACIBBBBGxqIBU2AgAgEyESIBBBAmohECAcQQJqIRwLIBAgEUoNAQJAIAIgEEEBakEEbGooAgAhEyASQQFqIRQgFCATIBQgE04bIRUgFSAGSyAVIBxKcgRAIBAgCmshFyASQQBOIBIgBkhxIRkgE0EATiATIBdBAWprIAdIcSEaIBkgGnEEQCAUIBMgFCATThshFQUgGQRAIBJBAWohFQUgGgRAIBMhFQUgAiAQQQRsakF+NgIAIBMhEiAQQQJqIRAgHEECaiEcDAQLCwsgFSAQayAKaiEWCyAVIBBrIApqIRYCQANAIAAgFUEEbGooAgAgASAWQQRsaigCAEcNASAVQQFqIRUgFkEBaiEWDAALCyACIBBBBGxqIBU2AgAgEyESIBBBAmohECAcQQJqIRwLIBAgEUoNAQJAIAIgEEEBakEEbGooAgAhEyASQQFqIRQgFCATIBQgE04bIRUgFSAGSyAVIBxKcgRAIBAgCmshFyASQQBOIBIgBkhxIRkgE0EATiATIBdBAWprIAdIcSEaIBkgGnEEQCAUIBMgFCATThshFQUgGQRAIBJBAWohFQUgGgRAIBMhFQUgAiAQQQRsakF+NgIAIBMhEiAQQQJqIRAgHEECaiEcDAQLCwsgFSAQayAKaiEWCyAVIBBrIApqIRYCQANAIAAgFUEEbGooAgAgASAWQQRsaigCAEcNASAVQQFqIRUgFkEBaiEWDAALCyACIBBBBGxqIBU2AgAgEyESIBBBAmohECAcQQJqIRwLIBAgEUoNASACIBBBAWpBBGxqKAIAIRMgEkEBaiEUIBQgEyAUIBNOGyEVIBUgBksgFSAcSnIEQCAQIAprIRcgEkEATiASIAZIcSEZIBNBAE4gEyAXQQFqayAHSHEhGiAZIBpxBEAgFCATIBQgE04bIRUFIBkEQCASQQFqIRUFIBoEQCATIRUFIAIgEEEEbGpBfjYCACATIRIgEEECaiEQIBxBAmohHAwECwsLIBUgEGsgCmohFgsgFSAQayAKaiEWAkADQCAAIBVBBGxqKAIAIAEgFkEEbGooAgBHDQEgFUEBaiEVIBZBAWohFgwACwsgAiAQQQRsaiAVNgIAIBMhEiAQQQJqIRAgHEECaiEcDAALCyACIAogC2pBBGxqKAIAIAZGBEAgAyAMQQRsaiAYNgIAIAwPCyAPIA5rQQFqIRsgBSAYIBtqQQRsaiEdPwBBgIAEbCEeIB0gHksEQCAdIB5rQYCABG5BwQBqQABBf0YEQEF+DwsLIAMgDEEEbGogGDYCACAEIAxBBGxqIA42AgAgBSAYQQRsaiACIAogDmpBBGxqIBtBBGz8CgAAIBggG2ohGCAMQQFqIQwMAAsLQX8LvQMBEn8gBCEHIAUhCCAEIAVqIQkgBiEKAkADQCAKQQBMDQEgASAKQQFrQQRsaigCACELIAIgCkEBa0EEbGooAgAhDCABIApBBGxqKAIAIAtrIQ0gByAIayEOIA5BAWsgDGshDyAOQQFqIAxrIRBBfiERIA9BAE4gDyANSHEEQCADIAsgD2pBBGxqKAIAIRELQX4hEiAQQQBOIBAgDUhxBEAgAyALIBBqQQRsaigCACESCyAOQQAgCmtGBEBBACETBSAOIApGBEBBASETBSARQQBOIBEgBEhxIRQgEkEATiASIA5BAWprIAVIcSEVIBQgFXEEQCARQQFqIBJOIRMFIBQhEwsLCyATBEAgEUEBaiEWBSASIRYLIBYgDmshFyAHIBZrIRgCQANAIBhBAEwNASAJQQFrIQkgACAJakEAOgAAIBhBAWshGAwACwsgEwRAIAlBAWshCSAAIAlqQQE6AAAgFkEBayEHIBchCAUgCUEBayEJIAAgCWpBAjoAACAWIQcgF0EBayEICyAKQQFrIQoMAAsLAkADQCAHQQBMDQEgCUEBayEJIAAgCWpBADoAACAHQQFrIQcMAAsLIAkLCzwBAEEACzZtYWtlZnVuLWRpZmYvMSBvbGQ9IG5ldz0gaHVua3M9IGRlbGV0ZWQ9IGluc2VydGVkPSUKQCA=';
 
 let pipeInst = null;
 let pipeEpoch = 0;
@@ -1837,7 +2444,7 @@ function runPipe(input) {
   i32[aMid / 4 + N] = -1;
   i32[bMid / 4 + M] = -2;
   i32.fill(-2, vOff / 4, vOff / 4 + 2 * maxDm + 1);
-  const D = inst.exports.forward(aMid, bMid, vOff, tOffOff, tLoOff, tDataOff, N, M, Dub);
+  const D = inst.exports.forward4(aMid, bMid, vOff, tOffOff, tLoOff, tDataOff, N, M, Dub);
   i32[aMid / 4 + N] = saveA;
   i32[bMid / 4 + M] = saveB;
   if (D < 0) return null;
